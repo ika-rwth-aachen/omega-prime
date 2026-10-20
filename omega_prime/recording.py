@@ -1,3 +1,4 @@
+import copy
 import itertools
 import logging
 import typing
@@ -16,6 +17,11 @@ import shapely
 from matplotlib import pyplot as plt
 from matplotlib.patches import Polygon as PltPolygon
 
+from . import environmental_conditions as envc
+from .environmental_conditions import (  # noqa: F401
+    PRECIPITATION_AMOUNT_REFERENCE_TYPE,
+    PRECIPITATION_INTENSITY_REFERENCE_TYPE,
+)
 from .map import MapOsi, MapOsiCenterline, ProjectionOffset
 from .map_odr import MapOdr
 from .maposicenterlinesegmentation import MapOsiCenterlineSegmentation
@@ -128,6 +134,9 @@ class Recording:
         projections (dict): Projection metadata with structure
             `{"proj_string": str | None, None: ProjectionOffset | None, int: ProjectionOffset | None}`.
         traffic_light_states (dict): Dictionary mapping timestamps to traffic light states.
+        environmental_conditions (dict): Dictionary mapping timestamps (`total_nanos`) to
+            `betterosi.EnvironmentalConditions`. Only timestamps that carry conditions have an entry.
+            Conditions of timestamps without moving objects are kept in the dictionary but not exported.
         host_vehicle_idx (int | None): Index of the host vehicle, if applicable.
     """
 
@@ -224,6 +233,7 @@ class Recording:
         host_vehicle_idx: int | None = None,
         validate=False,
         traffic_light_states: dict | None = None,
+        environmental_conditions: dict | None = None,
     ):
         "Initialize a Recording instance."
         df = self._ensure_polars_dataframe(df)
@@ -241,6 +251,7 @@ class Recording:
         df = self._ensure_motion_norm_columns(df)
         self.projections = validate_projections(projections)
         self.traffic_light_states = traffic_light_states if traffic_light_states is not None else {}
+        self.environmental_conditions = environmental_conditions if environmental_conditions is not None else {}
 
         df = bbx_to_polygon(df)
 
@@ -286,6 +297,27 @@ class Recording:
             self._moving_objects = {int(idx): self._MovingObjectClass(self, idx) for idx in self._df["idx"].unique()}
 
         return self._moving_objects
+
+    def set_environmental_conditions(
+        self, conditions: betterosi.EnvironmentalConditions, nanos: typing.Iterable[int] | None = None
+    ):
+        """
+        Set environmental conditions for the given timestamps (default: all frames of the recording).
+        Each timestamp gets its own copy of `conditions`.
+        """
+        for n in self.nanos2frame if nanos is None else nanos:
+            self.environmental_conditions[int(n)] = copy.deepcopy(conditions)
+
+    @property
+    def environmental_conditions_df(self) -> pl.DataFrame:
+        """
+        Environmental conditions as a DataFrame with one row per timestamp that carries conditions.
+        Enumerations are given as their integer value. A field that is not set (also one of an unset sub-message
+        `time_of_day`, `clouds`, `wind`, `sun`) is null; a field set to 0 is 0 (calm wind, sun on the horizon).
+        `precipitation_intensity` (mm/h) and `precipitation_amount` (mm) are measured values taken from
+        `source_reference` and null if there is no such reference. `environmental_conditions.from_row` is the inverse.
+        """
+        return envc.to_df(self.environmental_conditions, self.nanos2frame)
 
     def _parse_map_projection(self):
         if self.map is None:
@@ -362,12 +394,15 @@ class Recording:
                     gt.lane = [l._osi for l in self.map.lanes.values()]
             if nanos in self.traffic_light_states:
                 gt.traffic_light = self.traffic_light_states[nanos]
+            if nanos in self.environmental_conditions:
+                gt.environmental_conditions = self.environmental_conditions[nanos]
             yield gt
 
     @classmethod
     def from_osi_gts(cls, gts: list[betterosi.GroundTruth], **kwargs):
         projs: dict[typing.Any, typing.Any] = {"proj_string": None}
         traffic_light_states = {}
+        environmental_conditions = {}
 
         gts, tmp_gts = itertools.tee(gts, 2)
         first_gt = next(tmp_gts)
@@ -406,6 +441,8 @@ class Recording:
                             )
 
                 traffic_light_states[total_nanos] = gt.traffic_light
+                if gt.environmental_conditions is not None:
+                    environmental_conditions[total_nanos] = gt.environmental_conditions
 
                 for mv in gt.moving_object:
                     yield dict(
@@ -434,6 +471,9 @@ class Recording:
                     )
 
         df_mv = pl.DataFrame(get_gts(), schema=polars_schema).sort(["total_nanos", "idx"])
+        # conditions given explicitly (not None) take precedence over those of the ground truths
+        if kwargs.get("environmental_conditions") is None:
+            kwargs["environmental_conditions"] = environmental_conditions
         return cls(
             df_mv,
             projections=projs,
@@ -471,6 +511,7 @@ class Recording:
         df = pl.DataFrame(t, schema_overrides=polars_schema)
         host_vehicle_idx = None
         projections: dict[typing.Any, typing.Any] = {}
+        environmental_conditions: dict[int, betterosi.EnvironmentalConditions] = {}
         map = None
         metadata = t.schema.metadata or {}
         if metadata:
@@ -478,6 +519,12 @@ class Recording:
                 host_vehicle_idx = int(metadata[b"host_vehicle_idx"].decode())
 
             projections = decode_projections(metadata.get(b"projections_json"))
+            try:
+                environmental_conditions = envc.decode(
+                    metadata.get(b"environmental_conditions_json"), df["total_nanos"].unique()
+                )
+            except Exception as e:
+                warn(f"The environmental conditions could not be read: {e!r}")
 
             map_parsing = {}
             for MC in MAP_CLASSES:
@@ -494,6 +541,9 @@ class Recording:
                         if map is not None:
                             break
 
+        # conditions given explicitly (not None) take precedence over those of the file
+        if kwargs.get("environmental_conditions") is None:
+            kwargs["environmental_conditions"] = environmental_conditions
         return cls(
             df,
             map=map,
@@ -516,6 +566,9 @@ class Recording:
         encoded_projections = encode_projections(projections)
         if encoded_projections:
             proj_meta[b"projections_json"] = encoded_projections
+        encoded_conditions = envc.encode(self.environmental_conditions, self.nanos2frame)
+        if encoded_conditions:
+            metadata[b"environmental_conditions_json"] = encoded_conditions
         to_drop = ["frame"]
         optional_cols = [
             "polygon",
