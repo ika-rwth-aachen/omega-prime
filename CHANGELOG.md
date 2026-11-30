@@ -9,11 +9,11 @@ timestamp `p_timegaps.total_nanos` depends on row order, as it did before).
   all of them), and lanes are tested as prepared geometries after a bounding-box query of the tree.
 - `timegaps`: only the columns it uses go into the cross join with the time window (which polars runs as a
   range join); it carried every column of both sides before. The expression is unchanged, so are the results.
+  The intermediate property `crossed` therefore only holds `idx`, `total_nanos`, `geometry`, `distance_traveled`
+  and `vel` of both sides (the ego's with the suffix `_ego`).
 - `p_timegaps`: new parameter `overlap_horizon` [ns]. With it only overlaps within the horizon of the ego timestamp
   are used, computed block by block; without it (default) every overlap of the pair is used, as before.
 - `Recording.from_file(step_size=...)` also reaches an ASAM OpenDRIVE map embedded in an MCAP file.
-- Note: `needs_angle_adjustment` holds for nearly every point beyond the first vertex of the line (it compares
-  against the smallest vertex distance). Kept as it was; it may have been meant as `|lpd - s| <= epsi`.
 
 # 0.3.10
 
