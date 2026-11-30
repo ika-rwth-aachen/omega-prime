@@ -26,18 +26,19 @@ from .map import MapOsi, MapOsiCenterline, ProjectionOffset
 from .map_odr import MapOdr
 from .maposicenterlinesegmentation import MapOsiCenterlineSegmentation
 from .mapodrsegmentation import MapODRSegmentation
+from . import interpolation
 from .projection import (
     ORIGINAL_COLUMNS,
     decode_projections,
     encode_projections,
-    frame_to_source,
+    has_originals,
     offset_for_timestamp,
+    originals_to_source,
     project_moving_objects,
     restore_originals,
-    rotate,
     row_offsets,
+    source_to_originals,
     validate_projections,
-    wrap_angle,
 )
 from .schemas import polars_schema, recording_moving_object_schema
 from . import types
@@ -45,47 +46,6 @@ from . import types
 
 def timestamp2ts(timestamp: betterosi.Timestamp):
     return timestamp.seconds * 1_000_000_000 + timestamp.nanos
-
-
-def nearest(candidates: np.ndarray, targets: np.ndarray) -> np.ndarray:
-    "For each target the index of the nearest of the sorted `candidates`, the earlier one on a tie."
-    after = np.clip(np.searchsorted(candidates, targets), 0, len(candidates) - 1)
-    before = np.maximum(after - 1, 0)
-    return np.where(targets - candidates[before] <= candidates[after] - targets, before, after)
-
-
-def _rekey_per_timestamp(
-    per_nanos: dict, new2old: dict[int, int], kept_nanos: np.ndarray, keep_range: tuple[int, int]
-) -> dict:
-    """
-    Move per-timestamp information (`per_nanos`, keyed by original `total_nanos`) to the new timestamps.
-
-    Each new timestamp takes the information of its nearest original timestamp (`new2old`). When downsampling,
-    original timestamps between two new ones are not the nearest of any new timestamp; their information is kept on
-    the nearest new timestamp, if this has none yet. Only original timestamps within `keep_range` are moved this way.
-    Values that land on several new timestamps (upsampling) are copied, so that these do not share them.
-    """
-    if len(kept_nanos) == 0:
-        return {}
-    used_nanos = set(new2old.values())
-    pairs = [(new, old) for new, old in new2old.items() if old in per_nanos]
-    keep_min, keep_max = keep_range
-    skipped = np.array(
-        [k for k in per_nanos if isinstance(k, int | np.integer) and k not in used_nanos and keep_min <= k <= keep_max],
-        dtype=np.int64,
-    )
-    if len(skipped) > 0:
-        taken = {new for new, _ in pairs}
-        new = kept_nanos[nearest(kept_nanos, skipped)]
-        for i in np.argsort(np.abs(new - skipped), kind="stable"):
-            if int(new[i]) not in taken:
-                taken.add(int(new[i]))
-                pairs.append((int(new[i]), int(skipped[i])))
-    result, used = {}, set()
-    for new, old in pairs:
-        result[new] = copy.deepcopy(per_nanos[old]) if old in used else per_nanos[old]
-        used.add(old)
-    return result
 
 
 class MovingObject:
@@ -732,124 +692,40 @@ class Recording:
 
     def interpolate(self, new_nanos: list[int] | None = None, hz: float | None = None):
         """
-        Interpolate the recording to new timestamps or a given frequency.
+        Interpolate the recording to new timestamps or a given frequency and return it.
         Traffic light states, environmental conditions and projection offsets are taken from the nearest original
         timestamp. If several original timestamps fall onto one new timestamp (downsampling), the nearest one that
         carries the information is used. When the whole recording is resampled (`new_nanos` not given), this includes
         the original timestamps after the last new one; explicitly given `new_nanos` crop the information to their range.
-        The original pose (before `apply_projections()`) is interpolated in the source coordinate reference system.
+        The original pose and motion (`<column>_original`, before `apply_projections()`) are interpolated in the source
+        coordinate reference system, since the projection offsets can change from one timestamp to the next.
         """
         df = self._df
-        # The original pose (before `apply_projections()`) is interpolated after applying the projection offsets, since
-        # these can change from one timestamp to the next. It is mapped back with the offset of the new timestamp below.
-        source_cols = []
-        if all(c in df.columns for c in ["x_original", "y_original", "z_original"]):
-            source_cols = ["_x_source", "_y_source", "_z_source"]
-            offsets = row_offsets(self.projections, df["total_nanos"])
-            x_source, y_source = frame_to_source(df["x_original"].to_numpy(), df["y_original"].to_numpy(), offsets)
-            df = df.with_columns(
-                pl.Series("_x_source", x_source),
-                pl.Series("_y_source", y_source),
-                pl.Series("_z_source", df["z_original"].to_numpy() + offsets.z),
-            )
-        original_angle_cols = [c for c in ["yaw_original"] if c in df.columns]
-        nanos_min, nanos_max, frame_min, frame_max = df.select(
-            nanos_min=pl.col("total_nanos").min(),
-            nanos_max=pl.col("total_nanos").max(),
-            frame_min=pl.col("frame").min(),
-            frame_max=pl.col("frame").max(),
-        ).row(0)
-        resample_all = new_nanos is None
-        if new_nanos is None:
-            if hz is None:
-                new_nanos = np.linspace(nanos_min, nanos_max, frame_max - frame_min, dtype=int)
-            else:
-                step = 1e9 / hz
-                new_nanos = np.arange(start=nanos_min, stop=nanos_max + 1, step=step, dtype=int)
-        else:
-            new_nanos = np.array(new_nanos)
-        new_dfs = []
-        for [idx], track_df in df.group_by("idx"):
-            track_data = {}
-            track_new_nanos = new_nanos[
-                np.logical_and(
-                    track_df["total_nanos"].min() <= new_nanos,
-                    track_df["total_nanos"].max() >= new_nanos,
-                )
-            ]
-            for c in [
-                "x",
-                "y",
-                "z",
-                "vel_x",
-                "vel_y",
-                "vel_z",
-                "acc_x",
-                "acc_y",
-                "acc_z",
-                "length",
-                "width",
-                "height",
-                *source_cols,
-            ]:
-                track_data[c] = np.interp(track_new_nanos, track_df["total_nanos"], track_df[c])
-            nearest_idxs = nearest(track_df["total_nanos"].to_numpy(), track_new_nanos)
-            for c in ["type", "subtype", "role"]:
-                track_data[c] = track_df[c].to_numpy()[nearest_idxs]
-            for c in ["roll", "pitch", "yaw", *original_angle_cols]:
-                # Unwrap angles to handle discontinuities, then interpolate, then wrap back to [-π, π]
-                unwrapped_angles = np.unwrap(track_df[c])
-                interpolated = np.interp(track_new_nanos, track_df["total_nanos"], unwrapped_angles)
-                track_data[c] = wrap_angle(interpolated)
-            new_track_df = pl.DataFrame(track_data)
-            new_track_df = new_track_df.with_columns(
-                pl.Series(
-                    name="idx",
-                    values=np.ones_like(track_new_nanos) * idx,
-                    dtype=polars_schema["idx"],
-                ),
-                pl.Series(
-                    name="total_nanos",
-                    values=track_new_nanos,
-                    dtype=polars_schema["total_nanos"],
-                ),
-            )
-            new_dfs.append(new_track_df)
-        new_df = pl.concat(new_dfs, how="vertical")
+        originals = has_originals(df)
+        if originals:
+            df = originals_to_source(df, row_offsets(self.projections, df["total_nanos"]))
+        crop = new_nanos is not None
+        new_df = interpolation.interpolate_tracks(
+            df, np.array(new_nanos) if crop else interpolation.default_nanos(df, hz)
+        )
 
-        # Map each new timestamp to the nearest original timestamp to carry over per-timestamp information
-        old_nanos = np.array(sorted(self.nanos2frame), dtype=np.int64)
-        kept_nanos = new_df["total_nanos"].unique().sort().to_numpy()
-        new2old = dict(zip(kept_nanos.tolist(), old_nanos[nearest(old_nanos, kept_nanos)].tolist()))
-        # Original timestamps whose information may be moved to a new timestamp. When resampling the whole recording,
-        # these include the ones after the last new timestamp (partial last interval), otherwise the range is cropped.
-        if resample_all or len(kept_nanos) == 0:
-            keep_range = (nanos_min, nanos_max)
-        else:
-            keep_range = (kept_nanos[0], kept_nanos[-1])
-
-        def rekey(per_nanos: dict) -> dict:
-            return _rekey_per_timestamp(per_nanos, new2old, kept_nanos, keep_range)
-
-        projections = {k: v for k, v in self.projections.items() if k in ("proj_string", None)}
-        projections.update(rekey(self.projections))
-        if source_cols:
-            offsets = row_offsets(projections, new_df["total_nanos"])
-            x_orig, y_orig = rotate(
-                new_df["_x_source"].to_numpy() - offsets.x, new_df["_y_source"].to_numpy() - offsets.y, -offsets.yaw
-            )
-            new_df = new_df.with_columns(
-                pl.Series("x_original", x_orig),
-                pl.Series("y_original", y_orig),
-                pl.Series("z_original", new_df["_z_source"].to_numpy() - offsets.z),
-            ).drop(source_cols)
-        traffic_light_states = rekey(self.traffic_light_states)
-        environmental_conditions = rekey(self.environmental_conditions)
-        self.__init__(df=new_df, map=self.map, host_vehicle_idx=self.host_vehicle_idx)
-        # set after construction, so that subclasses do not have to accept the arguments in their `__init__`
-        self.projections = validate_projections(projections)
-        self.traffic_light_states = traffic_light_states
-        self.environmental_conditions = environmental_conditions
+        move = interpolation.carry_over(
+            np.array(sorted(self.nanos2frame), dtype=np.int64),
+            new_df["total_nanos"].unique().sort().to_numpy(),
+            crop,
+        )
+        frame_offsets = {k: v for k, v in self.projections.items() if isinstance(k, int)}
+        projections = {k: v for k, v in self.projections.items() if not isinstance(k, int)} | move(frame_offsets)
+        if originals:
+            new_df = source_to_originals(new_df, row_offsets(projections, new_df["total_nanos"]))
+        self.__init__(
+            df=new_df,
+            map=self.map,
+            host_vehicle_idx=self.host_vehicle_idx,
+            projections=projections,
+            traffic_light_states=move(self.traffic_light_states),
+            environmental_conditions=move(self.environmental_conditions),
+        )
         return self
 
     def _create_legend(self, ax):

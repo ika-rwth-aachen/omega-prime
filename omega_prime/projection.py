@@ -144,22 +144,72 @@ def frame_to_source(x, y, offsets: RowOffsets):
     return x_src + offsets.x, y_src + offsets.y
 
 
-def ensure_originals(df: pl.DataFrame) -> pl.DataFrame:
+def originals_to_source(df: pl.DataFrame, offsets: RowOffsets) -> pl.DataFrame:
     """
-    `df` with all `*_original` columns: created from the current values if there are none, kept if all exist.
-    Raises if only some exist: the values from before the projection would be incomplete.
+    `df` with its `*_original` columns (see `has_originals`) in the source CRS instead of the recording frame:
+    positions by `frame_to_source`, z shifted, yaw and the motion vectors rotated by the frame offset yaw of each row.
+    `source_to_originals` is the inverse.
+    """
+    x, y = frame_to_source(_original(df, "x"), _original(df, "y"), offsets)
+    return _with_originals(
+        df,
+        x=x,
+        y=y,
+        z=_original(df, "z") + offsets.z,
+        yaw=_original(df, "yaw") + offsets.yaw,
+        **_rotated_motion(df, offsets.yaw),
+    )
+
+
+def source_to_originals(df: pl.DataFrame, offsets: RowOffsets) -> pl.DataFrame:
+    "Inverse of `originals_to_source`: the `*_original` columns of `df` from the source CRS back in the recording frame."
+    x, y = rotate(_original(df, "x") - offsets.x, _original(df, "y") - offsets.y, -offsets.yaw)
+    return _with_originals(
+        df,
+        x=x,
+        y=y,
+        z=_original(df, "z") - offsets.z,
+        yaw=wrap_angle(_original(df, "yaw") - offsets.yaw),
+        **_rotated_motion(df, -offsets.yaw),
+    )
+
+
+def _original(df: pl.DataFrame, base: str) -> np.ndarray:
+    return df[f"{base}_original"].to_numpy()
+
+
+def _rotated_motion(df: pl.DataFrame, angle) -> dict[str, np.ndarray]:
+    "The original velocity and acceleration vectors of `df`, rotated by `angle`."
+    vel_x, vel_y = rotate(_original(df, "vel_x"), _original(df, "vel_y"), angle)
+    acc_x, acc_y = rotate(_original(df, "acc_x"), _original(df, "acc_y"), angle)
+    return {"vel_x": vel_x, "vel_y": vel_y, "acc_x": acc_x, "acc_y": acc_y}
+
+
+def _with_originals(df: pl.DataFrame, **values: np.ndarray) -> pl.DataFrame:
+    return df.with_columns(pl.Series(f"{base}_original", value) for base, value in values.items())
+
+
+def has_originals(df: pl.DataFrame) -> bool:
+    """
+    Whether `df` has the `*_original` columns. Raises if only some exist: the values from before the projection would
+    be incomplete.
     """
     missing = [c for c in ORIGINAL_COLUMNS if c not in df.columns]
-    if len(missing) == len(ORIGINAL_COLUMNS):
-        return df.with_columns(pl.col(base).alias(orig) for orig, base in ORIGINAL_COLUMNS.items())
-    if missing:
+    if 0 < len(missing) < len(ORIGINAL_COLUMNS):
         raise ValueError(f"Incomplete original columns, missing {missing}; all or none of them must exist.")
-    return df
+    return not missing
+
+
+def ensure_originals(df: pl.DataFrame) -> pl.DataFrame:
+    "`df` with all `*_original` columns: created from the current values if there are none (see `has_originals`)."
+    if has_originals(df):
+        return df
+    return df.with_columns(pl.col(base).alias(orig) for orig, base in ORIGINAL_COLUMNS.items())
 
 
 def restore_originals(df: pl.DataFrame) -> pl.DataFrame:
     "`df` with `x`, `y`, `z`, `yaw`, `vel_*`, `acc_*` set back to their `*_original` values; unchanged without them."
-    if ORIGINAL_COLUMNS.keys().isdisjoint(df.columns):
+    if not has_originals(df):
         return df
     return df.with_columns(pl.col(orig).alias(base) for orig, base in ORIGINAL_COLUMNS.items())
 
