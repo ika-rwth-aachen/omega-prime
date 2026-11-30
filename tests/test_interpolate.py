@@ -6,33 +6,27 @@ import pytest
 
 import omega_prime
 from omega_prime.map import ProjectionOffset
-from omega_prime.recording import nearest
+from omega_prime.interpolation import nearest
 
-from .recording_helpers import EC, HEAVY, MODERATE, ExplicitInitRecording, Fog, Precipitation, load, set_time_varying
-
-
-class OldInitRecording(omega_prime.Recording):
-    "Subclass with the arguments the old `interpolate()` passed to `__init__`."
-
-    def __init__(self, df, map=None, host_vehicle_idx=None):
-        super().__init__(df, map=map, host_vehicle_idx=host_vehicle_idx, validate=False)
+from .recording_helpers import EC, HEAVY, MODERATE, KwargsRecording, Fog, Precipitation, load, set_time_varying
 
 
-def test_interpolate_subclass_with_old_init():
-    rec = load()
-    sub = OldInitRecording(rec.df.drop("polygon"), map=rec.map, host_vehicle_idx=rec.host_vehicle_idx)
-    set_time_varying(sub)
-
-    assert sub.interpolate(hz=10) is sub
-    assert set(sub.environmental_conditions) == set(sub.nanos2frame)
+def assert_same_pose_and_motion(actual, expected, atol=1e-6):
+    "Position, yaw (as angle), velocity and acceleration in the x/y plane of both recordings are equal."
+    actual, expected = actual.df.sort(["total_nanos", "idx"]), expected.df.sort(["total_nanos", "idx"])
+    assert actual.height == expected.height
+    for c in ["x", "y", "z", "vel_x", "vel_y", "acc_x", "acc_y"]:
+        np.testing.assert_allclose(actual[c].to_numpy(), expected[c].to_numpy(), atol=atol, err_msg=c)
+    yaw_diff = (actual["yaw"].to_numpy() - expected["yaw"].to_numpy() + np.pi) % (2 * np.pi) - np.pi
+    np.testing.assert_allclose(yaw_diff, 0, atol=atol, err_msg="yaw")
 
 
 @pytest.mark.parametrize("suffix", [".mcap", ".parquet"])
-def test_interpolate_subclass_without_environmental_conditions_argument(tmp_path, suffix):
+def test_interpolate_subclass_with_kwargs(tmp_path, suffix):
     rec = load()
     set_time_varying(rec)
     rec.to_file(tmp_path / f"conditions{suffix}")
-    reloaded = ExplicitInitRecording.from_file(tmp_path / f"conditions{suffix}", validate=False)
+    reloaded = KwargsRecording.from_file(tmp_path / f"conditions{suffix}", validate=False)
 
     reloaded.interpolate(hz=10)
 
@@ -206,6 +200,8 @@ def test_interpolate_keeps_projections(tmp_path, varying, hz):
     rec.projections = {"proj_string": proj_string, **offsets}
     rec.apply_projections()
     assert not np.allclose(rec.df["x"], rec.df["x_original"])
+    originals = {c for c in rec.df.columns if c.endswith("_original")}
+    assert {"yaw_original", "vel_x_original", "acc_y_original"} <= originals
 
     rec.interpolate(hz=hz)
 
@@ -213,17 +209,13 @@ def test_interpolate_keeps_projections(tmp_path, varying, hz):
     assert rec.projections["proj_string"] == proj_string
     assert {k for k in rec.projections if k not in ("proj_string", None)} == new_nanos
     assert all(rec.projections[n] in offsets.values() for n in new_nanos)
-    assert "x_original" in rec.df.columns
+    assert {c for c in rec.df.columns if c.endswith("_original")} == originals
 
-    # the stored pose must stay in the source frame, so that it is not projected twice on reload
+    # the stored pose and motion must stay in the source frame, so that they are not projected twice on reload
     rec.to_mcap(tmp_path / "interpolated.mcap")
     reloaded = omega_prime.Recording.from_file(tmp_path / "interpolated.mcap", validate=False)
     assert reloaded.projections["proj_string"] == proj_string
-    expected = rec.df.sort(["total_nanos", "idx"])
-    actual = reloaded.df.sort(["total_nanos", "idx"])
-    assert actual.height == expected.height
-    for c in ["x", "y", "z"]:
-        np.testing.assert_allclose(actual[c].to_numpy(), expected[c].to_numpy(), atol=1e-6)
+    assert_same_pose_and_motion(reloaded, rec)
 
 
 @pytest.mark.parametrize("hz", [10, 2])
@@ -263,8 +255,4 @@ def test_interpolate_keeps_projections_with_crs_transformation(tmp_path, varying
     reloaded.map = rec.map
     reloaded.apply_projections()
 
-    expected = rec.df.sort(["total_nanos", "idx"])
-    actual = reloaded.df.sort(["total_nanos", "idx"])
-    assert actual.height == expected.height
-    for c in ["x", "y", "z"]:
-        np.testing.assert_allclose(actual[c].to_numpy(), expected[c].to_numpy(), atol=1e-6)
+    assert_same_pose_and_motion(reloaded, rec)
