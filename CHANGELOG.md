@@ -4,7 +4,10 @@
   The rotation covers the frame offset yaw, the map offset heading and the grid convergence between the source and the map projection (e.g. about 2.3 deg between UTM zone 32N and a local transverse Mercator at 6 deg E).
   Before, only `x`/`y` were transformed, so headings and motion vectors no longer matched the projected positions, and `materialize_projection` wrote this mismatch into the exported file.
 - `yaw_original`, `vel_x_original`, `vel_y_original`, `acc_x_original` and `acc_y_original` keep the values from before the projection; a normal export restores them like `x_original`/`y_original`/`z_original`.
-- `Recording.apply_projections` warns if some frames carry a projection offset and others have none (rows without an offset are projected as source CRS coordinates).
+- `Recording.apply_projections` warns if some rows carry a projection offset and others have none (rows without an offset are projected as source CRS coordinates).
+  It decides per row: a frame's own offset, an explicit `None` (no offset, even with a default offset) or the default offset for frames without an entry.
+- `Recording.apply_projections` computes from the `*_original` columns: a repeated call no longer projects the positions and rotates the directions twice.
+- `Recording.apply_projections` keeps nulls in `x`, `y`, `yaw`, `vel_*` and `acc_*`; a vector with a missing component is null in both components.
 - Frame numbers follow `total_nanos` in ascending order.
 
 # 0.3.8

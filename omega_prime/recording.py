@@ -718,7 +718,11 @@ class Recording:
         source and the target CRS.
         The values before applying projections are stored in `<column>_original` columns (`x`, `y`, `z`, `yaw`,
         `vel_x`, `vel_y`, `acc_x`, `acc_y`) to preserve the original pose information for export or reference.
-        Velocities and accelerations are rotated, not scaled by the projection's scale factor.
+        The projection is always computed from these original columns, so calling this method again (e.g. after
+        changing the map) does not project twice.
+        Velocities and accelerations are rotated, not scaled by the projection's scale factor. Nulls stay null; a
+        vector with a missing component is null in both components.
+        Warns if some rows get a projection offset and others none (explicit `None` frames or no default offset).
         """
         if self._df.height == 0:
             return self
@@ -743,6 +747,7 @@ class Recording:
                     offset_y=oy,
                     offset_z=oz,
                     offset_yaw=oyaw,
+                    has_offset=offset is not None,
                 )
             )
 
@@ -760,28 +765,29 @@ class Recording:
                     "offset_y": pl.Float64,
                     "offset_z": pl.Float64,
                     "offset_yaw": pl.Float64,
+                    "has_offset": pl.Boolean,
                 },
             )
             df = df.join(proj_df, on="total_nanos", how="left")
-            with_offset = [
-                int(ts) for ts, o in self.projections.items() if ts not in (None, "proj_string") and o is not None
-            ]
-            if default_offset is None and with_offset:
-                n_missing = df.select((~pl.col("total_nanos").is_in(with_offset)).sum()).item()
-                if n_missing:
-                    # Some frames carry an offset and others do not: the rows without one are treated as
-                    # coordinates in the source CRS, which is almost never intended in a mixed recording.
-                    warn(
-                        f"{n_missing} of {df.height} rows have no projection offset while other frames have one; "
-                        "they are projected without offset."
-                    )
+            # Rows of frames without an entry get the default offset; an explicit None entry means no offset,
+            # whatever the default (as on export, see `_projection_for_timestamp`).
             df = df.with_columns(
                 pl.lit(source_proj_string).alias("proj_string"),
                 pl.col("offset_x").fill_null(dox).alias("offset_x"),
                 pl.col("offset_y").fill_null(doy).alias("offset_y"),
                 pl.col("offset_z").fill_null(doz).alias("offset_z"),
                 pl.col("offset_yaw").fill_null(doyaw).alias("offset_yaw"),
+                pl.col("has_offset").fill_null(default_offset is not None).alias("has_offset"),
             )
+            n_without = df.select((~pl.col("has_offset")).sum()).item()
+            if 0 < n_without < df.height:
+                # Some rows carry an offset and others do not: the rows without one are treated as coordinates in
+                # the source CRS, which is almost never intended in a mixed recording.
+                warn(
+                    f"{n_without} of {df.height} rows have no projection offset while other rows have one; "
+                    "they are projected without offset."
+                )
+            df = df.drop("has_offset")
 
         else:
             df = df.with_columns(
@@ -796,8 +802,10 @@ class Recording:
         if df.select(pl.col("proj_string").is_null().any()).item():
             raise ValueError("Some rows do not have a projection string assigned.")
 
-        # Store original values before applying offsets, when it is the first projection. Columns are added one by
-        # one, so data that already carries x/y/z_original (e.g. from an older version) still gets yaw/vel/acc_original.
+        # Store original values before applying offsets, when it is the first projection. All values below are
+        # computed from the original columns, so a repeated call does not project twice. Columns are added one by
+        # one: data from an older version carries only x/y/z_original (x/y/z projected, directions not rotated),
+        # so its current yaw/vel/acc are still the original ones.
         missing_originals = [orig for orig in _ORIGINAL_COLUMNS if orig not in df.columns]
         if missing_originals:
             df = df.with_columns(pl.col(_ORIGINAL_COLUMNS[orig]).alias(orig) for orig in missing_originals)
@@ -824,9 +832,10 @@ class Recording:
                 y_tgt * np.cos(m_oyaw) - x_tgt * np.sin(m_oyaw),
             )
 
-        x = df["x"].to_numpy()
-        y = df["y"].to_numpy()
-        yaw = df["yaw"].to_numpy()
+        # Nulls become NaN in numpy; `fill_nan(None)` below turns them back into nulls.
+        x = df["x_original"].to_numpy()
+        y = df["y_original"].to_numpy()
+        yaw = df["yaw_original"].to_numpy()
         x_new, y_new = to_map_local(x, y)
 
         # Directions change with the frame offset yaw, the map offset yaw and the grid convergence between the
@@ -840,17 +849,20 @@ class Recording:
         yaw_new = (yaw + rotation + np.pi) % (2 * np.pi) - np.pi
         cos_r, sin_r = np.cos(rotation), np.sin(rotation)
 
-        vel_x, vel_y = df["vel_x"].to_numpy(), df["vel_y"].to_numpy()
-        acc_x, acc_y = df["acc_x"].to_numpy(), df["acc_y"].to_numpy()
+        vel_x, vel_y = df["vel_x_original"].to_numpy(), df["vel_y_original"].to_numpy()
+        acc_x, acc_y = df["acc_x_original"].to_numpy(), df["acc_y_original"].to_numpy()
+        new_values = {
+            "x": x_new,
+            "y": y_new,
+            "yaw": yaw_new,
+            "vel_x": vel_x * cos_r - vel_y * sin_r,
+            "vel_y": vel_x * sin_r + vel_y * cos_r,
+            "acc_x": acc_x * cos_r - acc_y * sin_r,
+            "acc_y": acc_x * sin_r + acc_y * cos_r,
+        }
         df = df.with_columns(
-            pl.Series(name="x", values=x_new),
-            pl.Series(name="y", values=y_new),
-            (pl.col("z") + pl.col("offset_z") - m_oz).alias("z"),
-            pl.Series(name="yaw", values=yaw_new),
-            pl.Series(name="vel_x", values=vel_x * cos_r - vel_y * sin_r),
-            pl.Series(name="vel_y", values=vel_x * sin_r + vel_y * cos_r),
-            pl.Series(name="acc_x", values=acc_x * cos_r - acc_y * sin_r),
-            pl.Series(name="acc_y", values=acc_x * sin_r + acc_y * cos_r),
+            (pl.col("z_original") + pl.col("offset_z") - m_oz).alias("z"),
+            *(pl.Series(name=c, values=v, dtype=pl.Float64).fill_nan(None) for c, v in new_values.items()),
         )
 
         df = bbx_to_polygon(df)

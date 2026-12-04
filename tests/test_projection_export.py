@@ -1,4 +1,5 @@
 import math
+import warnings
 
 import betterosi
 import polars as pl
@@ -379,7 +380,9 @@ def test_apply_projections_uses_zero_offset_for_explicit_none_frame():
         },
     )
 
-    recording.apply_projections()
+    # The explicit None overrides the default offset, so the recording mixes shifted and unshifted rows.
+    with pytest.warns(UserWarning, match="1 of 3 rows have no projection offset"):
+        recording.apply_projections()
     df = recording.df.sort("total_nanos")
 
     # The frame with an explicit None is not shifted, matching the export, which writes no offset for it.
@@ -410,14 +413,84 @@ def test_apply_projections_rotates_motion_independent_of_yaw():
         assert angle_diff(math.atan2(row["acc_y"], row["acc_x"]), motion) == pytest.approx(0.0, abs=1e-5)
 
 
-def test_apply_projections_adds_missing_direction_originals():
-    rows = moving_rows(0.7)
-    for row in rows:
-        row.update(x_original=row["x"], y_original=row["y"], z_original=row["z"])
+@pytest.mark.parametrize(
+    "projections",
+    [
+        # every frame has its own offset, no default
+        lambda rows: {"proj_string": UTM_32N, **{r["total_nanos"]: UTM_ORIGIN for r in rows}},
+        # default offset, every frame overrides it with its own
+        lambda rows: {"proj_string": UTM_32N, None: UTM_ORIGIN, **{r["total_nanos"]: UTM_ORIGIN for r in rows}},
+        # no frame has an offset
+        lambda rows: {"proj_string": LOCAL_TMERC, **{r["total_nanos"]: None for r in rows}},
+    ],
+)
+def test_apply_projections_does_not_warn_for_uniform_offsets(projections):
+    rows = moving_rows(0.0)
+    recording = Recording(
+        rows,
+        map=MapOdr.create(open_drive(LOCAL_TMERC), name="tmerc"),
+        projections=projections(rows),
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        recording.apply_projections()
+
+
+def test_apply_projections_keeps_nulls():
+    rows = moving_rows(0.3)
+    rows[0]["yaw"] = None
+    rows[1]["vel_x"] = None
+    rows[2]["acc_y"] = None
     recording = Recording(
         rows,
         map=MapOdr.create(open_drive(LOCAL_TMERC), name="tmerc"),
         projections={"proj_string": UTM_32N, None: UTM_ORIGIN},
+    )
+
+    recording.apply_projections()
+    df = recording.df.sort("total_nanos")
+
+    assert df["yaw"][0] is None and df["yaw"][1] is not None
+    # A vector with a missing component cannot be rotated: both components are null.
+    assert df["vel_x"][1] is None and df["vel_y"][1] is None
+    assert df["acc_x"][2] is None and df["acc_y"][2] is None
+    for column in ("yaw", "vel_x", "vel_y", "acc_x", "acc_y"):
+        assert not df[column].is_nan().any()
+    assert df["vel_x"][0] is not None and df["acc_x"][0] is not None
+
+
+def test_apply_projections_twice_does_not_project_twice():
+    recording = Recording(
+        moving_rows(0.3),
+        map=MapOdr.create(open_drive(LOCAL_TMERC), name="tmerc"),
+        projections={"proj_string": UTM_32N, None: UTM_ORIGIN},
+    )
+    columns = ["x", "y", "z", "yaw", "vel_x", "vel_y", "acc_x", "acc_y"]
+
+    recording.apply_projections()
+    first = recording.df.sort("total_nanos").select(columns)
+    recording.apply_projections()
+    second = recording.df.sort("total_nanos").select(columns)
+
+    for column in columns:
+        assert second[column].to_list() == pytest.approx(first[column].to_list(), abs=1e-9)
+
+
+def test_apply_projections_adds_missing_direction_originals():
+    # Data projected by an older version: x/y/z projected with x/y/z_original, directions not rotated and without
+    # yaw/vel/acc_original.
+    rows = moving_rows(0.7)
+    recording = Recording(
+        rows,
+        map=MapOdr.create(open_drive(LOCAL_TMERC), name="tmerc"),
+        projections={"proj_string": UTM_32N, None: UTM_ORIGIN},
+    )
+    recording.apply_projections()
+    expected = recording.df.sort("total_nanos")
+    directional = ["yaw", "vel_x", "vel_y", "acc_x", "acc_y"]
+    recording._df = recording._df.with_columns(pl.col(f"{c}_original").alias(c) for c in directional).drop(
+        *(f"{c}_original" for c in directional)
     )
     assert "yaw_original" not in recording.df.columns
 
@@ -425,9 +498,13 @@ def test_apply_projections_adds_missing_direction_originals():
 
     df = recording.df.sort("total_nanos")
     assert df["yaw_original"].to_list() == pytest.approx([0.7] * 3)
+    # Positions are not projected a second time, directions are rotated once.
+    for column in ("x", "y", "z", *directional):
+        assert df[column].to_list() == pytest.approx(expected[column].to_list(), abs=1e-9)
     base = next(recording.to_osi_gts()).moving_object[0].base
     assert base.orientation.yaw == pytest.approx(rows[0]["yaw"])
     assert base.velocity.x == pytest.approx(rows[0]["vel_x"])
+    assert base.position.x == pytest.approx(rows[0]["x"])
 
 
 def test_frame_numbers_follow_time():
