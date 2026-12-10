@@ -737,6 +737,33 @@ class Recording:
         )
         return self
 
+    def cut_to_timespan(self, start: int | None = None, end: int | None = None) -> "Recording":
+        """
+        The part of the recording from `start` to `end` (`total_nanos`, both included, None for no bound) as a new
+        recording of the same class with the same map and host vehicle. The moving objects keep all their columns, also
+        the `*_original` ones of a projected recording. Traffic light states, environmental conditions and the frame
+        offsets of the projections are cut to the same timestamps; the cut shares their values with this recording.
+        """
+
+        def cut(per_nanos: dict) -> dict:
+            return {n: v for n, v in per_nanos.items() if (start is None or n >= start) and (end is None or n <= end)}
+
+        df = self._df
+        if start is not None:
+            df = df.filter(pl.col("total_nanos") >= start)
+        if end is not None:
+            df = df.filter(pl.col("total_nanos") <= end)
+        frame_offsets = {k: v for k, v in self.projections.items() if isinstance(k, int)}
+        return type(self)(
+            # the shapely polygons are built again from the bounding boxes
+            df.drop("polygon", strict=False),
+            map=self.map,
+            host_vehicle_idx=self.host_vehicle_idx,
+            projections={k: v for k, v in self.projections.items() if not isinstance(k, int)} | cut(frame_offsets),
+            traffic_light_states=cut(self.traffic_light_states),
+            environmental_conditions=cut(self.environmental_conditions),
+        )
+
     def _create_legend(self, ax):
         handles, labels = ax.get_legend_handles_labels()
         host_label = f"{self.host_vehicle_idx} - HV"

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import betterosi
+import numpy as np
 
 import omega_prime
 
@@ -42,3 +43,13 @@ class KwargsRecording(omega_prime.Recording):
         super().__init__(
             df, map=map, projections=projections, host_vehicle_idx=host_vehicle_idx, validate=validate, **kwargs
         )
+
+
+def assert_same_pose_and_motion(actual, expected, atol=1e-6):
+    "Position, yaw (as angle), velocity and acceleration in the x/y plane of both recordings are equal."
+    actual, expected = actual.df.sort(["total_nanos", "idx"]), expected.df.sort(["total_nanos", "idx"])
+    assert actual.height == expected.height
+    for c in ["x", "y", "z", "vel_x", "vel_y", "acc_x", "acc_y"]:
+        np.testing.assert_allclose(actual[c].to_numpy(), expected[c].to_numpy(), atol=atol, err_msg=c)
+    yaw_diff = (actual["yaw"].to_numpy() - expected["yaw"].to_numpy() + np.pi) % (2 * np.pi) - np.pi
+    np.testing.assert_allclose(yaw_diff, 0, atol=atol, err_msg="yaw")

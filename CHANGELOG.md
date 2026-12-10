@@ -14,6 +14,10 @@ timestamp `p_timegaps.total_nanos` depends on row order, as it did before).
 - `p_timegaps`: new parameter `overlap_horizon` [ns]. With it only overlaps within the horizon of the ego timestamp
   are used, computed block by block; without it (default) every overlap of the pair is used, as before.
 - `Recording.from_file(step_size=...)` also reaches an ASAM OpenDRIVE map embedded in an MCAP file.
+- `Recording.cut_to_timespan(start, end)`: the part of a recording between two timestamps (both included) as a new
+  recording of the same class. Traffic light states, environmental conditions and the frame offsets of the projections
+  are cut with the moving objects, and a projected recording keeps its `*_original` columns together with the
+  projection metadata, so its export stays correct.
 - `Recording.can_apply_projections`: whether the recording carries projection metadata and a known source CRS, the
   condition under which `from_file(apply_proj=True)` projects. `from_file` logs a failed projection and goes on with
   the unprojected recording; a caller that must not do so loads with `apply_proj=False` and calls `apply_projections()`

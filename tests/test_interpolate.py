@@ -8,17 +8,17 @@ import omega_prime
 from omega_prime.map import ProjectionOffset
 from omega_prime.interpolation import nearest
 
-from .recording_helpers import EC, HEAVY, MODERATE, KwargsRecording, Fog, Precipitation, load, set_time_varying
-
-
-def assert_same_pose_and_motion(actual, expected, atol=1e-6):
-    "Position, yaw (as angle), velocity and acceleration in the x/y plane of both recordings are equal."
-    actual, expected = actual.df.sort(["total_nanos", "idx"]), expected.df.sort(["total_nanos", "idx"])
-    assert actual.height == expected.height
-    for c in ["x", "y", "z", "vel_x", "vel_y", "acc_x", "acc_y"]:
-        np.testing.assert_allclose(actual[c].to_numpy(), expected[c].to_numpy(), atol=atol, err_msg=c)
-    yaw_diff = (actual["yaw"].to_numpy() - expected["yaw"].to_numpy() + np.pi) % (2 * np.pi) - np.pi
-    np.testing.assert_allclose(yaw_diff, 0, atol=atol, err_msg="yaw")
+from .recording_helpers import (
+    EC,
+    HEAVY,
+    MODERATE,
+    Fog,
+    KwargsRecording,
+    Precipitation,
+    assert_same_pose_and_motion,
+    load,
+    set_time_varying,
+)
 
 
 @pytest.mark.parametrize("suffix", [".mcap", ".parquet"])
