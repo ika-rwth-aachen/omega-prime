@@ -702,3 +702,13 @@ def test_project_moving_objects_rejects_incomplete_originals():
 
     with pytest.raises(ValueError, match="Incomplete original columns"):
         project_moving_objects(df, {}, crs, crs, None)
+
+
+def test_can_apply_projections():
+    assert make_recording(apply=False).can_apply_projections
+    # no projection metadata
+    assert not Recording(moving_rows(0.0, n=1)).can_apply_projections
+    # offsets, but no source CRS on the recording or a map (like an ego-local recording without georeference)
+    assert not Recording(
+        moving_rows(0.0, n=1), projections={None: ProjectionOffset(1.0, 2.0, 0.0, 0.0)}
+    ).can_apply_projections

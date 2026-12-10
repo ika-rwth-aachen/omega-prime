@@ -635,7 +635,7 @@ class Recording:
             elif r.map is None:
                 warn(f"No map could be found: {map_parsing}")
 
-        if apply_proj and r.projections and r._source_proj_string() is not None:
+        if apply_proj and r.can_apply_projections:
             try:
                 r.apply_projections()
             except Exception as e:
@@ -658,6 +658,14 @@ class Recording:
             self.to_mcap(filepath, materialize_projection=materialize_projection)
             return
         raise ValueError(f"Unsupported file suffix `{suffix}`. Expected one of: `.parquet`, `.mcap`.")
+
+    @property
+    def can_apply_projections(self) -> bool:
+        """
+        Whether the recording carries projection metadata and its source CRS is known (its own `proj_string` or that of
+        the map), the condition under which `from_file(apply_proj=True)` calls `apply_projections()`.
+        """
+        return bool(self.projections) and self._source_proj_string() is not None
 
     def apply_projections(self):
         """
