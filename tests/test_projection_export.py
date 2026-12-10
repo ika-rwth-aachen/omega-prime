@@ -501,6 +501,33 @@ def test_export_takes_proj_string_from_unparsed_map():
     assert gt.proj_string == LOCAL_TMERC
 
 
+def test_source_crs_from_first_map_survives_a_map_change(tmp_path):
+    # Without an own proj_string the coordinates are in the CRS of the first map. Projecting onto a second map must
+    # still start from that CRS, and the export must name it.
+    offset = ProjectionOffset(x=5.0, y=-3.0)
+    recording = Recording(
+        moving_rows(0.3),
+        map=MapOdr.create(open_drive(LOCAL_TMERC), name="tmerc"),
+        projections={None: offset},
+    )
+    recording.apply_projections()
+    recording.map = MapOdr.create(OPEN_DRIVE, name="test")
+    recording.apply_projections()
+
+    expected = Recording(
+        moving_rows(0.3),
+        map=MapOdr.create(OPEN_DRIVE, name="test"),
+        projections={"proj_string": LOCAL_TMERC, None: offset},
+    ).apply_projections()
+    for column in ("x", "y", "yaw", "vel_x", "vel_y"):
+        assert recording.df[column].to_list() == pytest.approx(expected.df[column].to_list(), abs=1e-6)
+    assert recording.projections["proj_string"] == LOCAL_TMERC
+    assert next(recording.to_osi_gts()).proj_string == LOCAL_TMERC
+    output = tmp_path / "after_map_change.parquet"
+    recording.to_parquet(output)
+    assert Recording.from_parquet(output).projections["proj_string"] == LOCAL_TMERC
+
+
 def test_project_moving_objects_without_recording():
     # Same CRS on both sides: only the frame offset (yaw 0.5, shift) and the map offset (shift) act.
     crs = pyproj.CRS.from_string(LOCAL_TMERC)

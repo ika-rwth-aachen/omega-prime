@@ -611,7 +611,8 @@ class Recording:
         The values before applying projections are stored in `<column>_original` columns (`x`, `y`, `z`, `yaw`,
         `vel_x`, `vel_y`, `acc_x`, `acc_y`) to preserve the original pose information for export or reference.
         The projection is always computed from these original columns, so calling this method again (e.g. after
-        changing the map) does not project twice.
+        changing the map) does not project twice. A source CRS taken from the map is stored in
+        `projections["proj_string"]`, so it stays the CRS of the original columns after the map is replaced.
         Velocities and accelerations are rotated, not scaled by the projection's scale factor. Raises a `ValueError`
         and leaves the recording unchanged if the transformation does not preserve angles (no single rotation holds
         for all directions, e.g. Mercator to an equirectangular projection). Nulls stay null; a vector with a missing
@@ -633,6 +634,9 @@ class Recording:
             self._df, self.projections, pyproj.CRS.from_string(source_proj_string), target_crs, self.map.proj_offset
         )
         self._df = bbx_to_polygon(df)
+        # The originals stay in the source CRS. Keep it, also when it came from this map: a later projection onto
+        # another map and the export must not take the CRS of that map instead.
+        self.projections["proj_string"] = source_proj_string
         return self
 
     def interpolate(self, new_nanos: list[int] | None = None, hz: float | None = None):
