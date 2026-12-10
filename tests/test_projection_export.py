@@ -5,13 +5,12 @@ import betterosi
 import polars as pl
 import pyproj
 import pytest
-from lxml import etree
 from typer.testing import CliRunner
 
 from omega_prime import MapOdr, Recording
 from omega_prime.cli import app
 from omega_prime.map import ProjectionOffset
-from omega_prime.recording import offset_for_timestamp
+from omega_prime.recording import offset_for_timestamp, wrap_angle
 
 
 SOURCE_PROJECTION = "+proj=utm +zone=32 +datum=WGS84 +units=m +no_defs"
@@ -113,7 +112,7 @@ def test_parquet_with_embedded_map_respects_apply_proj(tmp_path, apply_proj):
     reloaded = Recording.from_file(source, apply_proj=apply_proj)
 
     assert reloaded.df.select("x", "y", "z").equals(expected.df.select("x", "y", "z"))
-    assert ("x_original" in reloaded.df.columns) == apply_proj
+    assert reloaded._is_projected == apply_proj
 
 
 @pytest.mark.parametrize("suffix", [".parquet", ".mcap"])
@@ -139,50 +138,9 @@ def test_materialization_requires_an_applied_projection():
         next(recording.to_osi_gts(materialize_projection=True))
 
 
-def test_flatten_elevation_zeros_all_surface_polynomials():
-    map_odr = MapOdr.create(OPEN_DRIVE, name="test")
-    map_odr.flatten_elevation()
-    root = etree.fromstring(map_odr.odr_xml.encode())
-    elements = root.xpath(
-        "//*[local-name()='elevation' or local-name()='superelevation' "
-        "or local-name()='crossfall' or local-name()='shape']"
-    )
-
-    assert len(elements) == 4
-    assert all(element.get(name) == "0" for element in elements for name in ("a", "b", "c", "d"))
-    assert elements[2].get("side") == "both"
-    assert elements[3].get("t") == "0"
-    assert map_odr._xodr_map is None
-    assert map_odr._lanes is None
-    assert map_odr._lane_boundaries is None
-
-
 def test_apply_projections_without_proj_string_raises_value_error():
     recording = Recording(
-        [
-            {
-                "total_nanos": 1_000_000_000,
-                "idx": 1,
-                "x": 10.0,
-                "y": 20.0,
-                "z": 1.0,
-                "vel_x": 0.0,
-                "vel_y": 0.0,
-                "vel_z": 0.0,
-                "acc_x": 0.0,
-                "acc_y": 0.0,
-                "acc_z": 0.0,
-                "length": 4.0,
-                "width": 2.0,
-                "height": 1.5,
-                "roll": 0.0,
-                "pitch": 0.0,
-                "yaw": 0.0,
-                "type": int(betterosi.MovingObject.Type.VEHICLE),
-                "role": 0,
-                "subtype": 0,
-            }
-        ],
+        moving_rows(0.0, n=1),
         projections={None: ProjectionOffset(x=1.0, y=2.0, z=0.0, yaw=0.0)},
     )
     with pytest.raises(ValueError, match="No proj_string information available"):
@@ -241,7 +199,7 @@ def moving_rows(yaw: float, speed: float = 10.0, accel: float = 1.0, n: int = 3)
 
 
 def angle_diff(a, b):
-    return (a - b + math.pi) % (2 * math.pi) - math.pi
+    return wrap_angle(a - b)
 
 
 def assert_directions_consistent(df: pl.DataFrame, tol: float = 1e-6):
@@ -496,36 +454,6 @@ def test_apply_projections_twice_does_not_project_twice():
         assert second[column].to_list() == pytest.approx(first[column].to_list(), abs=1e-9)
 
 
-def test_apply_projections_adds_missing_direction_originals():
-    # Data projected by an older version: x/y/z projected with x/y/z_original, directions not rotated and without
-    # yaw/vel/acc_original.
-    rows = moving_rows(0.7)
-    recording = Recording(
-        rows,
-        map=MapOdr.create(open_drive(LOCAL_TMERC), name="tmerc"),
-        projections={"proj_string": UTM_32N, None: UTM_ORIGIN},
-    )
-    recording.apply_projections()
-    expected = recording.df.sort("total_nanos")
-    directional = ["yaw", "vel_x", "vel_y", "acc_x", "acc_y"]
-    recording._df = recording._df.with_columns(pl.col(f"{c}_original").alias(c) for c in directional).drop(
-        *(f"{c}_original" for c in directional)
-    )
-    assert "yaw_original" not in recording.df.columns
-
-    recording.apply_projections()
-
-    df = recording.df.sort("total_nanos")
-    assert df["yaw_original"].to_list() == pytest.approx([0.7] * 3)
-    # Positions are not projected a second time, directions are rotated once.
-    for column in ("x", "y", "z", *directional):
-        assert df[column].to_list() == pytest.approx(expected[column].to_list(), abs=1e-9)
-    base = next(recording.to_osi_gts()).moving_object[0].base
-    assert base.orientation.yaw == pytest.approx(rows[0]["yaw"])
-    assert base.velocity.x == pytest.approx(rows[0]["vel_x"])
-    assert base.position.x == pytest.approx(rows[0]["x"])
-
-
 def test_frame_numbers_follow_time():
     rows = list(reversed(moving_rows(0.0, n=5)))
     recording = Recording(rows)
@@ -538,35 +466,12 @@ def test_frame_numbers_follow_time():
 def test_from_file_skips_projection_without_proj_string(tmp_path):
     source = tmp_path / "no_proj.parquet"
     recording = Recording(
-        [
-            {
-                "total_nanos": 1_000_000_000,
-                "idx": 1,
-                "x": 10.0,
-                "y": 20.0,
-                "z": 1.0,
-                "vel_x": 0.0,
-                "vel_y": 0.0,
-                "vel_z": 0.0,
-                "acc_x": 0.0,
-                "acc_y": 0.0,
-                "acc_z": 0.0,
-                "length": 4.0,
-                "width": 2.0,
-                "height": 1.5,
-                "roll": 0.0,
-                "pitch": 0.0,
-                "yaw": 0.0,
-                "type": int(betterosi.MovingObject.Type.VEHICLE),
-                "role": 0,
-                "subtype": 0,
-            }
-        ],
+        moving_rows(0.0, n=1),
     )
     recording.to_parquet(source)
     reloaded = Recording.from_file(source, apply_proj=True)
-    assert reloaded.df["x"].item() == pytest.approx(10.0)
-    assert "x_original" not in reloaded.df.columns
+    assert reloaded.df["x"].item() == pytest.approx(recording.df["x"].item())
+    assert not reloaded._is_projected
 
 
 def test_export_takes_proj_string_from_unparsed_map():

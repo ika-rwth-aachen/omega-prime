@@ -8,6 +8,7 @@
   It decides per row: a frame's own offset, an explicit `None` (no offset, even with a default offset) or the default offset for frames without an entry.
 - `Recording.apply_projections` computes from the `*_original` columns: a repeated call no longer projects the positions and rotates the directions twice.
 - `Recording.apply_projections` keeps nulls in `x`, `y`, `yaw`, `vel_*` and `acc_*`; a vector with a missing component is null in both components.
+  Rows without a position get null directions: the rotation at their position is unknown.
 - Frame numbers follow `total_nanos` in ascending order.
 - `Recording.to_osi_gts` (`.mcap` export) writes the map's `proj_string` for a recording without an own `proj_string` also when the map was not parsed before.
 

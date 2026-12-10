@@ -84,10 +84,18 @@ MAP_CLASSES = [
 
 # Columns that hold directions in the x/y plane; `apply_projections` rotates them together with the positions.
 _DIRECTIONAL_COLUMNS = ("yaw", "vel_x", "vel_y", "acc_x", "acc_y")
-# Step (in meters) along the local x axis that `apply_projections` pushes through the projection to get the rotation.
-_ROTATION_PROBE_M = 1.0
 # Columns that keep the values from before a projection; they restore the original pose on export.
 _ORIGINAL_COLUMNS = {f"{base}_original": base for base in ("x", "y", "z", *_DIRECTIONAL_COLUMNS)}
+
+
+def wrap_angle(angle):
+    "Wrap angles (radians) to [-pi, pi)."
+    return (angle + np.pi) % (2 * np.pi) - np.pi
+
+
+def _rotate(x, y, cos, sin):
+    "Rotate the vectors (x, y) by the angle with the given cosine and sine."
+    return x * cos - y * sin, x * sin + y * cos
 
 
 def offset_for_timestamp(projections: dict[typing.Any, typing.Any], total_nanos: int) -> ProjectionOffset | None:
@@ -406,9 +414,13 @@ class Recording:
         elif hasattr(self.map, "parse"):
             self.map.parse()
 
+    @property
+    def _is_projected(self) -> bool:
+        "Whether `apply_projections` ran: it keeps the values from before in the `*_original` columns."
+        return "x_original" in self._df.columns
+
     def _materialized_projection_metadata(self) -> dict[typing.Any, typing.Any]:
-        required_columns = {"x_original", "y_original", "z_original"}
-        if not required_columns.issubset(self._df.columns):
+        if not self._is_projected:
             raise ValueError(
                 "No applied projection found. Load with `apply_proj=True` or call `apply_projections()` first."
             )
@@ -754,10 +766,7 @@ class Recording:
         df = df.drop("has_offset")
         source_crs = pyproj.CRS.from_string(source_proj_string)
 
-        # Store original values before applying offsets, when it is the first projection. All values below are
-        # computed from the original columns, so a repeated call does not project twice. Columns are added one by
-        # one: data from an older version carries only x/y/z_original (x/y/z projected, directions not rotated),
-        # so its current yaw/vel/acc are still the original ones.
+        # Keep the values from before the first projection; everything below is computed from them.
         missing_originals = [orig for orig in _ORIGINAL_COLUMNS if orig not in df.columns]
         if missing_originals:
             df = df.with_columns(pl.col(_ORIGINAL_COLUMNS[orig]).alias(orig) for orig in missing_originals)
@@ -775,14 +784,9 @@ class Recording:
 
         def to_map_local(x, y):
             "Recording frame -> source CRS (frame offset) -> target CRS -> map local (map offset)."
-            x_src = x * np.cos(offset_yaw) - y * np.sin(offset_yaw) + offset_x
-            y_src = x * np.sin(offset_yaw) + y * np.cos(offset_yaw) + offset_y
-            x_tgt, y_tgt = transformer.transform(x_src, y_src)
-            x_tgt, y_tgt = np.asarray(x_tgt) - m_ox, np.asarray(y_tgt) - m_oy
-            return (
-                x_tgt * np.cos(m_oyaw) + y_tgt * np.sin(m_oyaw),
-                y_tgt * np.cos(m_oyaw) - x_tgt * np.sin(m_oyaw),
-            )
+            x_src, y_src = _rotate(x, y, np.cos(offset_yaw), np.sin(offset_yaw))
+            x_tgt, y_tgt = transformer.transform(x_src + offset_x, y_src + offset_y)
+            return _rotate(np.asarray(x_tgt) - m_ox, np.asarray(y_tgt) - m_oy, np.cos(m_oyaw), -np.sin(m_oyaw))
 
         # Nulls become NaN in numpy; `fill_nan(None)` below turns them back into nulls.
         x = df["x_original"].to_numpy()
@@ -795,22 +799,15 @@ class Recording:
         # local x axis through the same chain; the direction between both projected points is the rotation of the
         # frame at this position. It does not depend on yaw, so rows without a valid yaw still get their vel/acc
         # rotated. Projections used for maps are conformal, so one rotation holds for all directions.
-        x_ahead, y_ahead = to_map_local(x + _ROTATION_PROBE_M, y)
+        probe_m = 1.0
+        x_ahead, y_ahead = to_map_local(x + probe_m, y)
         rotation = np.arctan2(y_ahead - y_new, x_ahead - x_new)
-        yaw_new = (yaw + rotation + np.pi) % (2 * np.pi) - np.pi
         cos_r, sin_r = np.cos(rotation), np.sin(rotation)
 
-        vel_x, vel_y = df["vel_x_original"].to_numpy(), df["vel_y_original"].to_numpy()
-        acc_x, acc_y = df["acc_x_original"].to_numpy(), df["acc_y_original"].to_numpy()
-        new_values = {
-            "x": x_new,
-            "y": y_new,
-            "yaw": yaw_new,
-            "vel_x": vel_x * cos_r - vel_y * sin_r,
-            "vel_y": vel_x * sin_r + vel_y * cos_r,
-            "acc_x": acc_x * cos_r - acc_y * sin_r,
-            "acc_y": acc_x * sin_r + acc_y * cos_r,
-        }
+        new_values = {"x": x_new, "y": y_new, "yaw": wrap_angle(yaw + rotation)}
+        for vector in ("vel", "acc"):
+            vx, vy = df[f"{vector}_x_original"].to_numpy(), df[f"{vector}_y_original"].to_numpy()
+            new_values[f"{vector}_x"], new_values[f"{vector}_y"] = _rotate(vx, vy, cos_r, sin_r)
         df = df.with_columns(
             (pl.col("z_original") + pl.col("offset_z") - m_oz).alias("z"),
             *(pl.Series(name=c, values=v, dtype=pl.Float64).fill_nan(None) for c, v in new_values.items()),
@@ -875,7 +872,7 @@ class Recording:
                 # Unwrap angles to handle discontinuities, then interpolate, then wrap back to [-π, π]
                 unwrapped_angles = np.unwrap(track_df[c])
                 interpolated = np.interp(track_new_nanos, track_df["total_nanos"], unwrapped_angles)
-                track_data[c] = np.mod(interpolated + np.pi, 2 * np.pi) - np.pi
+                track_data[c] = wrap_angle(interpolated)
             new_track_df = pl.DataFrame(track_data)
             new_track_df = new_track_df.with_columns(
                 pl.Series(
