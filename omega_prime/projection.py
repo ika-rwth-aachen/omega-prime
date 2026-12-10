@@ -20,6 +20,10 @@ from .map import ProjectionOffset
 DIRECTIONAL_COLUMNS = ("yaw", "vel_x", "vel_y", "acc_x", "acc_y")
 # Columns that keep the values from before a projection, mapped to their base column.
 ORIGINAL_COLUMNS = {f"{base}_original": base for base in ("x", "y", "z", *DIRECTIONAL_COLUMNS)}
+# Step [m] of the probe points that give the local derivative of a projection, and the largest relative deviation of
+# that derivative from a scaled rotation (a transformation that preserves angles) that is accepted.
+_PROBE_M = 1.0
+_CONFORMAL_TOL = 1e-6
 
 
 def offset_components(offset: ProjectionOffset | None) -> tuple[float, float, float, float]:
@@ -160,6 +164,22 @@ def restore_originals(df: pl.DataFrame) -> pl.DataFrame:
     return df.with_columns(pl.col(orig).alias(base) for orig, base in ORIGINAL_COLUMNS.items())
 
 
+def _require_conformal(a, b, c, d, source_crs: pyproj.CRS, target_crs: pyproj.CRS):
+    """
+    Raise if the local derivative `[[a, b], [c, d]]` does not preserve angles (`a = d`, `b = -c`) at a row with a
+    position: no single rotation then holds for all directions.
+    """
+    with np.errstate(invalid="ignore", divide="ignore"):
+        distortion = np.hypot(a - d, b + c) / np.hypot(a, c)
+    distortion = distortion[np.isfinite(distortion)]
+    if distortion.size and distortion.max() > _CONFORMAL_TOL:
+        raise ValueError(
+            f"The transformation from {source_crs.to_string()!r} to {target_crs.to_string()!r} does not preserve "
+            f"angles (relative distortion up to {distortion.max():.2g}); directions cannot be rotated consistently. "
+            "Use conformal projections (e.g. UTM, transverse Mercator) for the recording and the map."
+        )
+
+
 def project_moving_objects(
     df: pl.DataFrame,
     projections: dict[typing.Any, typing.Any],
@@ -174,9 +194,10 @@ def project_moving_objects(
     Writes `x`, `y`, `z`, `yaw`, `vel_x`/`vel_y` and `acc_x`/`acc_y` and keeps the values from before the first
     projection in the `*_original` columns (see `ensure_originals`); it always computes from these, so a repeated call
     does not project twice. Directions are rotated by the frame offset yaw, the map offset yaw and the grid convergence
-    between both CRS; velocities and accelerations are rotated, not scaled. Nulls stay null; a vector with a missing
-    component and the directions of a row without a position are null. Warns if some rows get a frame offset and
-    others none.
+    between both CRS; velocities and accelerations are rotated, not scaled. Raises a `ValueError` if the
+    transformation does not preserve angles (e.g. Mercator to an equirectangular projection), before anything is
+    written. Nulls stay null; a vector with a missing component and the directions of a row without a position are
+    null. Warns if some rows get a frame offset and others none.
     """
     df = ensure_originals(df)
     offsets = row_offsets(projections, df["total_nanos"])
@@ -204,13 +225,16 @@ def project_moving_objects(
     x_new, y_new = to_map_local(x, y)
 
     # Directions change with the frame offset yaw, the map offset yaw and the grid convergence between the source
-    # and the target CRS (e.g. UTM vs. a local transverse Mercator). Push a point one step along the local x axis
-    # through the same chain; the direction between both projected points is the rotation of the frame at this
-    # position. It does not depend on yaw, so rows without a valid yaw still get their vel/acc rotated. Projections
-    # used for maps are conformal, so one rotation holds for all directions.
-    probe_m = 1.0
-    x_ahead, y_ahead = to_map_local(x + probe_m, y)
-    rotation = np.arctan2(y_ahead - y_new, x_ahead - x_new)
+    # and the target CRS (e.g. UTM vs. a local transverse Mercator). Push points one step along the local x and y axes
+    # through the same chain: their images (a, c) and (b, d) give the local derivative. If it preserves angles, one
+    # rotation, the direction of the x image, holds for all directions. It does not depend on yaw, so rows without a
+    # valid yaw still get their vel/acc rotated.
+    x_east, y_east = to_map_local(x + _PROBE_M, y)
+    x_north, y_north = to_map_local(x, y + _PROBE_M)
+    a, c = x_east - x_new, y_east - y_new
+    b, d = x_north - x_new, y_north - y_new
+    _require_conformal(a, b, c, d, source_crs, target_crs)
+    rotation = np.arctan2(c, a)
 
     new_values = {
         "x": x_new,

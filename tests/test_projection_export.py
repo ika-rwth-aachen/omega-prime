@@ -270,6 +270,22 @@ def test_apply_projections_keeps_directions_consistent_with_map_offset_heading()
     assert_directions_consistent(recording.df)
 
 
+def test_apply_projections_rejects_transformation_that_does_not_preserve_angles():
+    # Spherical Mercator -> equirectangular at 60 deg N: the x axis keeps its direction, but a 45 deg course ends up at
+    # about 26.6 deg, so no single rotation fits all directions.
+    mercator_60n = ProjectionOffset(x=0.0, y=6378137.0 * math.log(math.tan(math.pi / 4 + math.radians(30))))
+    equirectangular = "+proj=eqc +lat_ts=0 +lon_0=0 +datum=WGS84 +units=m +no_defs"
+    recording = Recording(
+        moving_rows(math.radians(45)),
+        map=MapOdr.create(open_drive(equirectangular), name="eqc"),
+        projections={"proj_string": "EPSG:3857", None: mercator_60n},
+    )
+
+    with pytest.raises(ValueError, match="does not preserve angles"):
+        recording.apply_projections()
+    assert not recording._is_projected
+
+
 def test_export_after_projection_restores_original_directions(tmp_path):
     rows = moving_rows(0.7)
     recording = Recording(
