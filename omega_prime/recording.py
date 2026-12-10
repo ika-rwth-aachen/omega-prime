@@ -1,5 +1,4 @@
 import itertools
-import json
 import logging
 import typing
 from pathlib import Path
@@ -21,6 +20,16 @@ from .map import MapOsi, MapOsiCenterline, ProjectionOffset
 from .map_odr import MapOdr
 from .maposicenterlinesegmentation import MapOsiCenterlineSegmentation
 from .mapodrsegmentation import MapODRSegmentation
+from .projection import (
+    ORIGINAL_COLUMNS,
+    decode_projections,
+    encode_projections,
+    offset_for_timestamp,
+    project_moving_objects,
+    restore_originals,
+    validate_projections,
+    wrap_angle,
+)
 from .schemas import polars_schema, recording_moving_object_schema
 from . import types
 
@@ -124,110 +133,13 @@ class Recording:
 
     _MovingObjectClass: typing.ClassVar = MovingObject
 
-    @staticmethod
-    def _offset_components(
-        offset: ProjectionOffset | None,
-    ) -> tuple[float, float, float, float]:
-        "Extract components from a ProjectionOffset, returning zeros if the offset is None."
-        if offset is None:
-            return 0.0, 0.0, 0.0, 0.0
-        return offset.x, offset.y, offset.z, offset.yaw
-
-    @staticmethod
-    def _encode_projections(
-        projections: dict[typing.Any, typing.Any],
-    ) -> bytes:
-        "Encode projection metadata into a JSON string and then to bytes"
-        if not projections:
-            return b""
-
-        def _serialize_offset(offset: ProjectionOffset | None):
-            if offset is None:
-                return None
-            return {"x": offset.x, "y": offset.y, "z": offset.z, "yaw": offset.yaw}
-
-        payload = {
-            "proj_string": projections.get("proj_string"),
-            "offsets": [
-                {
-                    "total_nanos": ts,
-                    "offset": _serialize_offset(offset),
-                }
-                for ts, offset in projections.items()
-                if ts != "proj_string"
-            ],
-        }
-        return json.dumps(payload).encode()
-
-    @staticmethod
-    def _decode_projections(
-        raw: bytes | str | None,
-    ) -> dict[typing.Any, typing.Any]:
-        "Decode projection metadata from bytes or string to a dictionary."
-        if raw in (None, b"", ""):
-            return {}
-        if isinstance(raw, bytes):
-            raw = raw.decode()
-        payload = json.loads(raw)
-        result: dict[typing.Any, typing.Any] = {"proj_string": payload.get("proj_string")}
-        for entry in payload.get("offsets", []):
-            offset_data = entry.get("offset")
-            offset = ProjectionOffset(**offset_data) if offset_data is not None else None
-            ts = entry.get("total_nanos")
-            key = None if ts is None else int(ts)
-            result[key] = offset
-        return result
-
-    @staticmethod
-    def _validate_projections_schema(
-        projections: dict[typing.Any, typing.Any] | None,
-    ) -> dict[typing.Any, typing.Any]:
-        """
-        Validate the schema of the projections dictionary, ensuring correct types and structure.
-        Projection metadata with structure:
-            `{"proj_string": str | None, None: ProjectionOffset | None, int: ProjectionOffset | None}`
-        """
-        if projections is None:
-            return {}
-        if not isinstance(projections, dict):
-            raise TypeError("`projections` must be a dictionary.")
-
-        validated: dict[typing.Any, typing.Any] = {}
-        if "proj_string" in projections:
-            validated["proj_string"] = projections["proj_string"]
-
-        for key, value in projections.items():
-            if key == "proj_string":
-                continue
-
-            if key is not None and not isinstance(key, int):
-                raise TypeError("Projection keys must be integers, `None`, or `proj_string`.")
-
-            if value is not None and not isinstance(value, ProjectionOffset):
-                raise TypeError("Projection values must be `ProjectionOffset` or `None`.")
-
-            validated[key] = value
-
-        return validated
-
-    def _projection_for_timestamp(
-        self,
-        total_nanos: int,
-        projections: dict[typing.Any, typing.Any] | None = None,
-    ) -> tuple[str | None, ProjectionOffset | None]:
-        projections = self.projections if projections is None else projections
-        source_proj_string = projections.get("proj_string")
-        if source_proj_string is None:
-            source_proj_string = getattr(self.map, "proj_string", None)
-
-        if total_nanos in projections:
-            offset = projections[total_nanos]
-        elif None in projections:
-            offset = projections[None]
-        else:
-            offset = None
-
-        return source_proj_string, offset
+    def _source_proj_string(self) -> str | None:
+        "CRS of the coordinates: the `proj_string` of the projections, otherwise the one of the attached map."
+        proj_string = self.projections.get("proj_string")
+        if proj_string is None and self.map is not None:
+            self._parse_map_projection()
+            proj_string = getattr(self.map, "proj_string", None)
+        return proj_string
 
     @staticmethod
     def get_moving_object_ground_truth(
@@ -277,7 +189,7 @@ class Recording:
     @staticmethod
     def _build_frame_mapping(df: pl.DataFrame) -> tuple[dict[int, int], pl.DataFrame]:
         "Build a mapping from `total_nanos` to frame numbers and return both the mapping and a DataFrame for joining."
-        nanos2frame = {n: i for i, n in enumerate(df["total_nanos"].unique())}
+        nanos2frame = {n: i for i, n in enumerate(df["total_nanos"].unique().sort())}
         mapping = pl.DataFrame(
             {
                 "total_nanos": list(nanos2frame.keys()),
@@ -327,7 +239,7 @@ class Recording:
         self.nanos2frame = nanos2frame
 
         df = self._ensure_motion_norm_columns(df)
-        self.projections = self._validate_projections_schema(projections)
+        self.projections = validate_projections(projections)
         self.traffic_light_states = traffic_light_states if traffic_light_states is not None else {}
 
         df = bbx_to_polygon(df)
@@ -375,29 +287,6 @@ class Recording:
 
         return self._moving_objects
 
-    def _df_with_original_pose_for_export(self, df: pl.DataFrame | None = None) -> pl.DataFrame:
-        """
-        Return a DataFrame with original pose columns (`x_original`, `y_original`, `z_original`, `yaw_original`)
-        for export, if they exist. This is used to ensure that the original pose information is preserved when
-        exporting to formats like Parquet or MCAP,
-        even if the main `x`, `y`, `z`, and `yaw` columns have been modified by projections.
-        """
-        df_export = self._df if df is None else df
-        original_to_base = {
-            "x_original": "x",
-            "y_original": "y",
-            "z_original": "z",
-            "yaw_original": "yaw",
-        }
-        overwrite_exprs = [
-            pl.col(original_col).alias(base_col)
-            for original_col, base_col in original_to_base.items()
-            if original_col in df_export.columns
-        ]
-        if overwrite_exprs:
-            df_export = df_export.with_columns(*overwrite_exprs)
-        return df_export
-
     def _parse_map_projection(self):
         if self.map is None:
             raise ValueError("A map is required to apply or materialize a projection.")
@@ -408,9 +297,13 @@ class Recording:
         elif hasattr(self.map, "parse"):
             self.map.parse()
 
+    @property
+    def _is_projected(self) -> bool:
+        "Whether `apply_projections` ran: it keeps the values from before in the `*_original` columns."
+        return "x_original" in self._df.columns
+
     def _materialized_projection_metadata(self) -> dict[typing.Any, typing.Any]:
-        required_columns = {"x_original", "y_original", "z_original"}
-        if not required_columns.issubset(self._df.columns):
+        if not self._is_projected:
             raise ValueError(
                 "No applied projection found. Load with `apply_proj=True` or call `apply_projections()` first."
             )
@@ -428,6 +321,15 @@ class Recording:
             projections[None] = target_offset
         return projections
 
+    def _export_view(self, materialize_projection: bool) -> tuple[pl.DataFrame, dict[typing.Any, typing.Any]]:
+        """
+        Moving objects and projection metadata to export: the projected coordinates described by the map's projection
+        if `materialize_projection`, otherwise the values from before the projection with the recording's metadata.
+        """
+        if materialize_projection:
+            return self._df, self._materialized_projection_metadata()
+        return restore_originals(self._df), self.projections
+
     def to_osi_gts(
         self, *, materialize_projection: bool = False
     ) -> typing.Generator[betterosi.GroundTruth, None, None]:
@@ -438,17 +340,14 @@ class Recording:
         describe them using the attached map's projection metadata.
         """
         first_iteration = True
-        if materialize_projection:
-            df_export = self._df
-            projections = self._materialized_projection_metadata()
-        else:
-            df_export = self._df_with_original_pose_for_export()
-            projections = self.projections
+        df_export, projections = self._export_view(materialize_projection)
+        # The materialized metadata always names the map's CRS; the recording's may leave it to the map.
+        source_proj_string = projections.get("proj_string") or self._source_proj_string()
         for [nanos], group_df in df_export.sort(["total_nanos"]).group_by("total_nanos", maintain_order=True):
             gt = self.get_moving_object_ground_truth(
                 nanos, group_df, host_vehicle_idx=self.host_vehicle_idx, validate=False
             )
-            source_proj_string, proj_offset = self._projection_for_timestamp(int(nanos), projections)
+            proj_offset = offset_for_timestamp(projections, int(nanos))
             if source_proj_string is not None:
                 gt.proj_string = source_proj_string
             if proj_offset is not None:
@@ -578,7 +477,7 @@ class Recording:
             if b"host_vehicle_idx" in metadata:
                 host_vehicle_idx = int(metadata[b"host_vehicle_idx"].decode())
 
-            projections = cls._decode_projections(metadata.get(b"projections_json"))
+            projections = decode_projections(metadata.get(b"projections_json"))
 
             map_parsing = {}
             for MC in MAP_CLASSES:
@@ -613,11 +512,10 @@ class Recording:
         if self.host_vehicle_idx is not None:
             metadata[b"host_vehicle_idx"] = str(self.host_vehicle_idx).encode()
         proj_meta = {}
-        projections = self._materialized_projection_metadata() if materialize_projection else self.projections
-        encoded_projections = self._encode_projections(projections)
+        df_export, projections = self._export_view(materialize_projection)
+        encoded_projections = encode_projections(projections)
         if encoded_projections:
             proj_meta[b"projections_json"] = encoded_projections
-        df_export = self._df if materialize_projection else self._df_with_original_pose_for_export()
         to_drop = ["frame"]
         optional_cols = [
             "polygon",
@@ -626,10 +524,7 @@ class Recording:
             "global_alt",
             "global_yaw",
             "proj_string",
-            "x_original",
-            "y_original",
-            "z_original",
-            "yaw_original",
+            *ORIGINAL_COLUMNS,
         ]
         to_drop.extend([c for c in optional_cols if c in df_export.columns])
         t = pyarrow.table(df_export.drop(*to_drop))
@@ -687,16 +582,11 @@ class Recording:
             elif r.map is None:
                 warn(f"No map could be found: {map_parsing}")
 
-        if r.projections and apply_proj:
-            source_proj_string = r.projections.get("proj_string")
-            if source_proj_string is None and r.map is not None:
-                r._parse_map_projection()
-                source_proj_string = getattr(r.map, "proj_string", None)
-            if source_proj_string is not None:
-                try:
-                    r.apply_projections()
-                except Exception:
-                    logging.warning("Failed to apply projections.", exc_info=True)
+        if apply_proj and r.projections and r._source_proj_string() is not None:
+            try:
+                r.apply_projections()
+            except Exception:
+                logging.warning("Failed to apply projections.", exc_info=True)
         return r
 
     def to_file(self, filepath, *, materialize_projection: bool = False):
@@ -715,117 +605,38 @@ class Recording:
         Apply projection transformations to the recording's moving object data based on the provided projection metadata
         and the map's projection. This method updates the `x`, `y`, and `z` columns of the recording's DataFrame
         according to the specified projections and transforms the coordinates to the target CRS if necessary.
-        The original coordinates before applying projections are stored in `x_original`, `y_original`, and `z_original`
-        columns to preserve the original pose information for export or reference.
+        Directions (`yaw`, `vel_x`/`vel_y`, `acc_x`/`acc_y`) and the bounding box polygons are rotated by the same
+        transformation, including the frame offset yaw, the map offset yaw and the grid convergence between the
+        source and the target CRS.
+        The values before applying projections are stored in `<column>_original` columns (`x`, `y`, `z`, `yaw`,
+        `vel_x`, `vel_y`, `acc_x`, `acc_y`) to preserve the original pose information for export or reference.
+        The projection is always computed from these original columns, so calling this method again (e.g. after
+        changing the map) does not project twice. A source CRS taken from the map is stored in
+        `projections["proj_string"]`, so it stays the CRS of the original columns after the map is replaced.
+        Velocities and accelerations are rotated, not scaled by the projection's scale factor. Raises a `ValueError`
+        and leaves the recording unchanged if the transformation does not preserve angles (no single rotation holds
+        for all directions, e.g. Mercator to an equirectangular projection). Nulls stay null; a vector with a missing
+        component is null in both components, and a row without a position has null directions.
+        Warns if some rows get a projection offset and others none (explicit `None` frames or no default offset).
         """
         if self._df.height == 0:
             return self
 
-        source_proj_string = self.projections.get("proj_string")
-        if source_proj_string is None and self.map is not None:
-            self._parse_map_projection()
-            source_proj_string = getattr(self.map, "proj_string", None)
-
+        source_proj_string = self._source_proj_string()
         if source_proj_string is None:
             raise ValueError("No proj_string information available on the recording or attached map.")
-
-        frame_projections: list[dict[str, typing.Any]] = []
-        for ts, offset in self.projections.items():
-            if ts in (None, "proj_string"):
-                continue
-            ox, oy, oz, oyaw = self._offset_components(offset)
-            frame_projections.append(
-                dict(
-                    total_nanos=int(ts),
-                    offset_x=ox,
-                    offset_y=oy,
-                    offset_z=oz,
-                    offset_yaw=oyaw,
-                )
-            )
-
-        df = self._df
-
-        default_offset = self.projections.get(None)
-        dox, doy, doz, doyaw = self._offset_components(default_offset)
-
-        if frame_projections:
-            proj_df = pl.DataFrame(
-                frame_projections,
-                schema={
-                    "total_nanos": polars_schema["total_nanos"],
-                    "offset_x": pl.Float64,
-                    "offset_y": pl.Float64,
-                    "offset_z": pl.Float64,
-                    "offset_yaw": pl.Float64,
-                },
-            )
-            df = df.join(proj_df, on="total_nanos", how="left")
-            df = df.with_columns(
-                pl.lit(source_proj_string).alias("proj_string"),
-                pl.col("offset_x").fill_null(dox).alias("offset_x"),
-                pl.col("offset_y").fill_null(doy).alias("offset_y"),
-                pl.col("offset_z").fill_null(doz).alias("offset_z"),
-                pl.col("offset_yaw").fill_null(doyaw).alias("offset_yaw"),
-            )
-
-        else:
-            df = df.with_columns(
-                pl.lit(source_proj_string).alias("proj_string"),
-                pl.lit(dox).alias("offset_x"),
-                pl.lit(doy).alias("offset_y"),
-                pl.lit(doz).alias("offset_z"),
-                pl.lit(doyaw).alias("offset_yaw"),
-            )
-        source_crs = pyproj.CRS.from_string(source_proj_string)
-
-        if df.select(pl.col("proj_string").is_null().any()).item():
-            raise ValueError("Some rows do not have a projection string assigned.")
-
-        # Store original values before applying offsets, when it is the first projection
-        if not any(col in df.columns for col in ["x_original", "y_original", "z_original"]):
-            df = df.with_columns(
-                pl.col("x").alias("x_original"),
-                pl.col("y").alias("y_original"),
-                pl.col("z").alias("z_original"),
-            )
-
-        # Update main columns with offset values
-        df = df.with_columns(
-            (
-                pl.col("x") * pl.col("offset_yaw").cos() - pl.col("y") * pl.col("offset_yaw").sin() + pl.col("offset_x")
-            ).alias("x"),
-            (
-                pl.col("x") * pl.col("offset_yaw").sin() + pl.col("y") * pl.col("offset_yaw").cos() + pl.col("offset_y")
-            ).alias("y"),
-            (pl.col("z") + pl.col("offset_z")).alias("z"),
-        )
 
         self._parse_map_projection()
         target_crs = self.map.projection
         if not target_crs:
             raise ValueError("Map does not have a valid projection defined.")
-
-        # Apply 2D proj string transformation
-        transformer = pyproj.Transformer.from_crs(source_crs, target_crs)
-        x_tgt, y_tgt = transformer.transform(df["x"].to_numpy(), df["y"].to_numpy())
-        df = df.with_columns(pl.Series(name="x", values=x_tgt), pl.Series(name="y", values=y_tgt))
-
-        # From map world to map local
-        if self.map.proj_offset:
-            m_ox, m_oy, m_oz, m_oyaw = self._offset_components(self.map.proj_offset)
-            df = df.with_columns(
-                ((pl.col("x") - m_ox) * np.cos(m_oyaw) + (pl.col("y") - m_oy) * np.sin(m_oyaw)).alias("x"),
-                ((pl.col("y") - m_oy) * np.cos(m_oyaw) - (pl.col("x") - m_ox) * np.sin(m_oyaw)).alias("y"),
-                (pl.col("z") - m_oz).alias("z"),
-            )
-
-        df = bbx_to_polygon(df)
-
-        # Remove temporary projection columns
-        df = df.drop("proj_string", "offset_x", "offset_y", "offset_z", "offset_yaw")
-
-        self._df = df
+        df = project_moving_objects(
+            self._df, self.projections, pyproj.CRS.from_string(source_proj_string), target_crs, self.map.proj_offset
+        )
+        self._df = bbx_to_polygon(df)
+        # The originals stay in the source CRS. Keep it, also when it came from this map: a later projection onto
+        # another map and the export must not take the CRS of that map instead.
+        self.projections["proj_string"] = source_proj_string
         return self
 
     def interpolate(self, new_nanos: list[int] | None = None, hz: float | None = None):
@@ -879,7 +690,7 @@ class Recording:
                 # Unwrap angles to handle discontinuities, then interpolate, then wrap back to [-π, π]
                 unwrapped_angles = np.unwrap(track_df[c])
                 interpolated = np.interp(track_new_nanos, track_df["total_nanos"], unwrapped_angles)
-                track_data[c] = np.mod(interpolated + np.pi, 2 * np.pi) - np.pi
+                track_data[c] = wrap_angle(interpolated)
             new_track_df = pl.DataFrame(track_data)
             new_track_df = new_track_df.with_columns(
                 pl.Series(

@@ -1,3 +1,21 @@
+# 0.3.9
+
+- `Recording.apply_projections` (also run by `Recording.from_file` with `apply_proj=True`) rotates `yaw`, `vel_x`/`vel_y`, `acc_x`/`acc_y` and the bounding box polygons together with the positions.
+  The rotation covers the frame offset yaw, the map offset heading and the grid convergence between the source and the map projection (e.g. about 2.3 deg between UTM zone 32N and a local transverse Mercator at 6 deg E).
+  Before, only `x`/`y` were transformed, so headings and motion vectors no longer matched the projected positions, and `materialize_projection` wrote this mismatch into the exported file.
+- `Recording.apply_projections` raises a `ValueError` (and leaves the recording unchanged) if the transformation from the source to the map projection does not preserve angles, e.g. spherical Mercator to an equirectangular projection.
+  No single rotation then fits all directions; before, such a transformation was accepted and gave headings and motion vectors that did not match the projected positions.
+- `yaw_original`, `vel_x_original`, `vel_y_original`, `acc_x_original` and `acc_y_original` keep the values from before the projection; a normal export restores them like `x_original`/`y_original`/`z_original`.
+- `Recording.apply_projections` warns if some rows carry a projection offset and others have none (rows without an offset are projected as source CRS coordinates).
+  It decides per row: a frame's own offset, an explicit `None` (no offset, even with a default offset) or the default offset for frames without an entry.
+- `Recording.apply_projections` computes from the `*_original` columns: a repeated call no longer projects the positions and rotates the directions twice.
+- `Recording.apply_projections` keeps nulls in `x`, `y`, `yaw`, `vel_*` and `acc_*`; a vector with a missing component is null in both components.
+  Rows without a position get null directions: the rotation at their position is unknown.
+- `Recording.apply_projections` stores the source CRS in `projections["proj_string"]` when it was taken from the map.
+  Before, projecting onto another map took the CRS of the new map as the CRS of the original columns (B -> B instead of A -> B) and the export named it.
+- Frame numbers follow `total_nanos` in ascending order.
+- `Recording.to_osi_gts` (`.mcap` export) writes the map's `proj_string` for a recording without an own `proj_string` also when the map was not parsed before.
+
 # 0.3.8
 
 - `ShapelyTrajectoryTools.trajectory_axis(x, y, yaw, l_append, still)`: the reference axis of a trajectory, its path extended at both ends.
