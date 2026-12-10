@@ -32,7 +32,8 @@ OPEN_DRIVE = f"""<OpenDRIVE>
 </OpenDRIVE>"""
 
 
-def make_recording() -> Recording:
+def make_recording(apply: bool = True) -> Recording:
+    "A recording in UTM 32N with a frame offset, projected onto the map of `OPEN_DRIVE` if `apply`."
     recording = Recording(
         [
             {
@@ -64,26 +65,24 @@ def make_recording() -> Recording:
             None: ProjectionOffset(x=1.0, y=2.0, z=3.0, yaw=0.0),
         },
     )
-    recording._df = recording._df.with_columns(
-        pl.lit(1012.0).alias("x_original"),
-        pl.lit(2034.0).alias("y_original"),
-        pl.lit(6.5).alias("z_original"),
-    )
-    return recording
+    return recording.apply_projections() if apply else recording
 
 
 def test_materialized_osi_export_uses_current_coordinates_and_map_projection():
     recording = make_recording()
+    projected = recording.df.row(0, named=True)
 
     normal_gt = next(recording.to_osi_gts())
     materialized_gt = next(recording.to_osi_gts(materialize_projection=True))
 
-    assert normal_gt.moving_object[0].base.position.x == 1012.0
+    assert normal_gt.moving_object[0].base.position.x == pytest.approx(12.0)
+    assert normal_gt.moving_object[0].base.orientation.yaw == pytest.approx(0.5)
     assert normal_gt.proj_string == SOURCE_PROJECTION
     assert normal_gt.proj_frame_offset.position.x == 1.0
 
-    assert materialized_gt.moving_object[0].base.position.x == 12.0
-    assert materialized_gt.moving_object[0].base.position.y == 34.0
+    assert materialized_gt.moving_object[0].base.position.x == pytest.approx(projected["x"])
+    assert materialized_gt.moving_object[0].base.position.y == pytest.approx(projected["y"])
+    assert materialized_gt.moving_object[0].base.orientation.yaw == pytest.approx(projected["yaw"])
     assert materialized_gt.proj_string == TARGET_PROJECTION
     assert materialized_gt.proj_frame_offset.position.x == 100.0
     assert materialized_gt.proj_frame_offset.position.y == 200.0
@@ -92,13 +91,13 @@ def test_materialized_osi_export_uses_current_coordinates_and_map_projection():
 
 def test_materialized_parquet_is_idempotent_when_loaded(tmp_path):
     output = tmp_path / "projected.parquet"
-    make_recording().to_parquet(output, materialize_projection=True)
+    recording = make_recording()
+    recording.to_parquet(output, materialize_projection=True)
 
     reloaded = Recording.from_file(output, validate=False)
 
-    assert reloaded.df["x"].item() == pytest.approx(12.0)
-    assert reloaded.df["y"].item() == pytest.approx(34.0)
-    assert reloaded.df["z"].item() == pytest.approx(1.5)
+    for coordinate in ("x", "y", "z", "yaw"):
+        assert reloaded.df[coordinate].item() == pytest.approx(recording.df[coordinate].item())
 
 
 @pytest.mark.parametrize("apply_proj", [True, False])
@@ -131,8 +130,7 @@ def test_materialize_projection_cli_with_embedded_parquet_map(tmp_path, suffix):
 
 
 def test_materialization_requires_an_applied_projection():
-    recording = make_recording()
-    recording._df = recording._df.drop("x_original", "y_original", "z_original")
+    recording = make_recording(apply=False)
 
     with pytest.raises(ValueError, match="No applied projection found"):
         next(recording.to_osi_gts(materialize_projection=True))
@@ -517,3 +515,14 @@ def test_project_moving_objects_without_recording():
     assert (row["vel_x"], row["vel_y"]) == pytest.approx((3 * math.cos(0.5), 3 * math.sin(0.5)), abs=1e-6)
     assert (row["acc_x"], row["acc_y"]) == pytest.approx((-math.sin(0.5), math.cos(0.5)), abs=1e-6)
     assert all(out.row(1, named=True)[c] is None for c in ("x", "y", "yaw", "vel_x", "acc_y"))
+
+
+def test_project_moving_objects_rejects_incomplete_originals():
+    crs = pyproj.CRS.from_string(LOCAL_TMERC)
+    columns = ("x", "y", "z", "yaw", "vel_x", "vel_y", "acc_x", "acc_y")
+    df = pl.DataFrame({"total_nanos": [0], **{c: [0.0] for c in columns}}).with_columns(
+        pl.col(c).alias(f"{c}_original") for c in ("x", "y", "z")
+    )
+
+    with pytest.raises(ValueError, match="Incomplete original columns"):
+        project_moving_objects(df, {}, crs, crs, None)

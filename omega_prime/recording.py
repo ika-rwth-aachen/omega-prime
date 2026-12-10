@@ -26,6 +26,7 @@ from .projection import (
     encode_projections,
     offset_for_timestamp,
     project_moving_objects,
+    restore_originals,
     validate_projections,
     wrap_angle,
 )
@@ -287,23 +288,6 @@ class Recording:
 
         return self._moving_objects
 
-    def _df_with_original_pose_for_export(self, df: pl.DataFrame | None = None) -> pl.DataFrame:
-        """
-        Return a DataFrame with the original pose and motion columns (`x_original`, `y_original`, `z_original`,
-        `yaw_original`, `vel_x_original`, `vel_y_original`, `acc_x_original`, `acc_y_original`) for export, if they
-        exist. This is used to ensure that the original pose information is preserved when exporting to formats like
-        Parquet or MCAP, even if the main columns have been modified by projections.
-        """
-        df_export = self._df if df is None else df
-        overwrite_exprs = [
-            pl.col(original_col).alias(base_col)
-            for original_col, base_col in ORIGINAL_COLUMNS.items()
-            if original_col in df_export.columns
-        ]
-        if overwrite_exprs:
-            df_export = df_export.with_columns(*overwrite_exprs)
-        return df_export
-
     def _parse_map_projection(self):
         if self.map is None:
             raise ValueError("A map is required to apply or materialize a projection.")
@@ -352,7 +336,7 @@ class Recording:
             df_export = self._df
             projections = self._materialized_projection_metadata()
         else:
-            df_export = self._df_with_original_pose_for_export()
+            df_export = restore_originals(self._df)
             projections = self.projections
         source_proj_string = self._source_proj_string(projections)
         for [nanos], group_df in df_export.sort(["total_nanos"]).group_by("total_nanos", maintain_order=True):
@@ -528,7 +512,7 @@ class Recording:
         encoded_projections = encode_projections(projections)
         if encoded_projections:
             proj_meta[b"projections_json"] = encoded_projections
-        df_export = self._df if materialize_projection else self._df_with_original_pose_for_export()
+        df_export = self._df if materialize_projection else restore_originals(self._df)
         to_drop = ["frame"]
         optional_cols = [
             "polygon",

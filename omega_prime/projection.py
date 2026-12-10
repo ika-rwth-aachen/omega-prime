@@ -20,8 +20,6 @@ from .map import ProjectionOffset
 DIRECTIONAL_COLUMNS = ("yaw", "vel_x", "vel_y", "acc_x", "acc_y")
 # Columns that keep the values from before a projection, mapped to their base column.
 ORIGINAL_COLUMNS = {f"{base}_original": base for base in ("x", "y", "z", *DIRECTIONAL_COLUMNS)}
-# Per-row frame offset, joined in and dropped again by `project_moving_objects`.
-_OFFSET_COLUMNS = ("offset_x", "offset_y", "offset_z", "offset_yaw")
 
 
 def offset_components(offset: ProjectionOffset | None) -> tuple[float, float, float, float]:
@@ -99,21 +97,30 @@ def offset_for_timestamp(projections: dict[typing.Any, typing.Any], total_nanos:
     return projections.get(None)
 
 
-def _offsets_table(projections: dict[typing.Any, typing.Any], total_nanos: pl.Series) -> pl.DataFrame:
-    """
-    One row per unique timestamp with its offset (`offset_x`, `offset_y`, `offset_z`, `offset_yaw`, zeros without
-    one) and `has_offset`.
-    """
+class RowOffsets(typing.NamedTuple):
+    "Frame offset of each row (zeros for rows without one) and whether the row has one."
+
+    x: np.ndarray
+    y: np.ndarray
+    z: np.ndarray
+    yaw: np.ndarray
+    present: np.ndarray
+
+
+def row_offsets(projections: dict[typing.Any, typing.Any], total_nanos: pl.Series) -> RowOffsets:
+    "Frame offset of each row of `total_nanos`, chosen by `offset_for_timestamp`."
     nanos = total_nanos.unique()
     offsets = [offset_for_timestamp(projections, ts) for ts in nanos.to_list()]
     components = np.array([offset_components(offset) for offset in offsets], dtype=np.float64).reshape(-1, 4)
-    return pl.DataFrame(
+    table = pl.DataFrame(
         [
             nanos,
-            *(pl.Series(name, components[:, i], dtype=pl.Float64) for i, name in enumerate(_OFFSET_COLUMNS)),
-            pl.Series("has_offset", [offset is not None for offset in offsets], dtype=pl.Boolean),
+            *(pl.Series(name, components[:, i], dtype=pl.Float64) for i, name in enumerate(("x", "y", "z", "yaw"))),
+            pl.Series("present", [offset is not None for offset in offsets], dtype=pl.Boolean),
         ]
     )
+    rows = total_nanos.to_frame().join(table, on=total_nanos.name, how="left", maintain_order="left")
+    return RowOffsets(*(rows[name].to_numpy() for name in RowOffsets._fields))
 
 
 def wrap_angle(angle):
@@ -121,9 +128,36 @@ def wrap_angle(angle):
     return (angle + np.pi) % (2 * np.pi) - np.pi
 
 
-def _rotate(x, y, cos, sin):
-    "Rotate the vectors (x, y) by the angle with the given cosine and sine."
+def rotate(x, y, angle):
+    "The vectors (x, y) rotated by `angle` (radians)."
+    cos, sin = np.cos(angle), np.sin(angle)
     return x * cos - y * sin, x * sin + y * cos
+
+
+def frame_to_source(x, y, offsets: RowOffsets):
+    "Positions in the recording frame -> source CRS: rotated by the frame offset yaw, then shifted by the offset."
+    x_src, y_src = rotate(x, y, offsets.yaw)
+    return x_src + offsets.x, y_src + offsets.y
+
+
+def ensure_originals(df: pl.DataFrame) -> pl.DataFrame:
+    """
+    `df` with all `*_original` columns: created from the current values if there are none, kept if all exist.
+    Raises if only some exist: the values from before the projection would be incomplete.
+    """
+    missing = [c for c in ORIGINAL_COLUMNS if c not in df.columns]
+    if len(missing) == len(ORIGINAL_COLUMNS):
+        return df.with_columns(pl.col(base).alias(orig) for orig, base in ORIGINAL_COLUMNS.items())
+    if missing:
+        raise ValueError(f"Incomplete original columns, missing {missing}; all or none of them must exist.")
+    return df
+
+
+def restore_originals(df: pl.DataFrame) -> pl.DataFrame:
+    "`df` with `x`, `y`, `z`, `yaw`, `vel_*`, `acc_*` set back to their `*_original` values; unchanged without them."
+    if ORIGINAL_COLUMNS.keys().isdisjoint(df.columns):
+        return df
+    return df.with_columns(pl.col(orig).alias(base) for orig, base in ORIGINAL_COLUMNS.items())
 
 
 def project_moving_objects(
@@ -138,14 +172,15 @@ def project_moving_objects(
 
     Chain: recording frame -> source CRS (frame offset from `projections`) -> target CRS -> map frame (map offset).
     Writes `x`, `y`, `z`, `yaw`, `vel_x`/`vel_y` and `acc_x`/`acc_y` and keeps the values from before the first
-    projection in the `*_original` columns; it always computes from these, so a repeated call does not project twice.
-    Directions are rotated by the frame offset yaw, the map offset yaw and the grid convergence between both CRS;
-    velocities and accelerations are rotated, not scaled. Nulls stay null; a vector with a missing component and the
-    directions of a row without a position are null. Warns if some rows get a frame offset and others none.
+    projection in the `*_original` columns (see `ensure_originals`); it always computes from these, so a repeated call
+    does not project twice. Directions are rotated by the frame offset yaw, the map offset yaw and the grid convergence
+    between both CRS; velocities and accelerations are rotated, not scaled. Nulls stay null; a vector with a missing
+    component and the directions of a row without a position are null. Warns if some rows get a frame offset and
+    others none.
     """
-    df = df.with_columns(pl.col(base).alias(orig) for orig, base in ORIGINAL_COLUMNS.items() if orig not in df.columns)
-    df = df.join(_offsets_table(projections, df["total_nanos"]), on="total_nanos", how="left")
-    n_without = df["has_offset"].not_().sum()
+    df = ensure_originals(df)
+    offsets = row_offsets(projections, df["total_nanos"])
+    n_without = int((~offsets.present).sum())
     if 0 < n_without < df.height:
         # Rows without an offset are treated as coordinates in the source CRS, which is almost never intended in a
         # recording whose other rows carry one.
@@ -157,15 +192,10 @@ def project_moving_objects(
     transformer = pyproj.Transformer.from_crs(source_crs, target_crs)
     m_ox, m_oy, m_oz, m_oyaw = offset_components(map_offset)
 
-    offset_x = df["offset_x"].to_numpy()
-    offset_y = df["offset_y"].to_numpy()
-    offset_yaw = df["offset_yaw"].to_numpy()
-
     def to_map_local(x, y):
         "Recording frame -> source CRS (frame offset) -> target CRS -> map local (map offset)."
-        x_src, y_src = _rotate(x, y, np.cos(offset_yaw), np.sin(offset_yaw))
-        x_tgt, y_tgt = transformer.transform(x_src + offset_x, y_src + offset_y)
-        return _rotate(np.asarray(x_tgt) - m_ox, np.asarray(y_tgt) - m_oy, np.cos(m_oyaw), -np.sin(m_oyaw))
+        x_tgt, y_tgt = transformer.transform(*frame_to_source(x, y, offsets))
+        return rotate(np.asarray(x_tgt) - m_ox, np.asarray(y_tgt) - m_oy, -m_oyaw)
 
     # Nulls become NaN in numpy; `fill_nan(None)` below turns them back into nulls.
     x = df["x_original"].to_numpy()
@@ -181,14 +211,15 @@ def project_moving_objects(
     probe_m = 1.0
     x_ahead, y_ahead = to_map_local(x + probe_m, y)
     rotation = np.arctan2(y_ahead - y_new, x_ahead - x_new)
-    cos_r, sin_r = np.cos(rotation), np.sin(rotation)
 
-    new_values = {"x": x_new, "y": y_new, "yaw": wrap_angle(yaw + rotation)}
+    new_values = {
+        "x": x_new,
+        "y": y_new,
+        "z": df["z_original"].to_numpy() + offsets.z - m_oz,
+        "yaw": wrap_angle(yaw + rotation),
+    }
     for vector in ("vel", "acc"):
         vx, vy = df[f"{vector}_x_original"].to_numpy(), df[f"{vector}_y_original"].to_numpy()
-        new_values[f"{vector}_x"], new_values[f"{vector}_y"] = _rotate(vx, vy, cos_r, sin_r)
+        new_values[f"{vector}_x"], new_values[f"{vector}_y"] = rotate(vx, vy, rotation)
 
-    return df.with_columns(
-        (pl.col("z_original") + pl.col("offset_z") - m_oz).alias("z"),
-        *(pl.Series(name=c, values=v, dtype=pl.Float64).fill_nan(None) for c, v in new_values.items()),
-    ).drop(*_OFFSET_COLUMNS, "has_offset")
+    return df.with_columns(pl.Series(name=c, values=v, dtype=pl.Float64).fill_nan(None) for c, v in new_values.items())
