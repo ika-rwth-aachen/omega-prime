@@ -460,6 +460,24 @@ def test_apply_projections_keeps_nulls():
     assert df["vel_x"][0] is not None and df["acc_x"][0] is not None
 
 
+def test_apply_projections_gives_null_directions_without_position():
+    # Without a position the rotation at that row is unknown: its directions must not stay in the source frame.
+    rows = moving_rows(0.3)
+    rows[1]["x"] = None
+    recording = Recording(
+        rows,
+        map=MapOdr.create(open_drive(LOCAL_TMERC), name="tmerc"),
+        projections={"proj_string": UTM_32N, None: UTM_ORIGIN},
+    )
+
+    recording.apply_projections()
+    df = recording.df.sort("total_nanos")
+
+    for column in ("x", "y", "yaw", "vel_x", "vel_y", "acc_x", "acc_y"):
+        assert df[column][1] is None
+        assert df[column][0] is not None and df[column][2] is not None
+
+
 def test_apply_projections_twice_does_not_project_twice():
     recording = Recording(
         moving_rows(0.3),

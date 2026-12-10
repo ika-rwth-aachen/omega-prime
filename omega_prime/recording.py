@@ -90,6 +90,13 @@ _ROTATION_PROBE_M = 1.0
 _ORIGINAL_COLUMNS = {f"{base}_original": base for base in ("x", "y", "z", *_DIRECTIONAL_COLUMNS)}
 
 
+def offset_for_timestamp(projections: dict[typing.Any, typing.Any], total_nanos: int) -> ProjectionOffset | None:
+    "Offset of a frame: its own entry (also an explicit `None`), otherwise the default entry `None`, otherwise none."
+    if total_nanos in projections:
+        return projections[total_nanos]
+    return projections.get(None)
+
+
 def bbx_to_polygon(df):
     dxl = (pl.col("length") / 2) * pl.col("yaw").cos()
     dxw = (pl.col("width") / 2) * pl.col("yaw").sin()
@@ -227,14 +234,7 @@ class Recording:
         if source_proj_string is None:
             source_proj_string = getattr(self.map, "proj_string", None)
 
-        if total_nanos in projections:
-            offset = projections[total_nanos]
-        elif None in projections:
-            offset = projections[None]
-        else:
-            offset = None
-
-        return source_proj_string, offset
+        return source_proj_string, offset_for_timestamp(projections, total_nanos)
 
     @staticmethod
     def get_moving_object_ground_truth(
@@ -735,72 +735,35 @@ class Recording:
         if source_proj_string is None:
             raise ValueError("No proj_string information available on the recording or attached map.")
 
-        frame_projections: list[dict[str, typing.Any]] = []
-        for ts, offset in self.projections.items():
-            if ts in (None, "proj_string"):
-                continue
-            ox, oy, oz, oyaw = self._offset_components(offset)
-            frame_projections.append(
-                dict(
-                    total_nanos=int(ts),
-                    offset_x=ox,
-                    offset_y=oy,
-                    offset_z=oz,
-                    offset_yaw=oyaw,
-                    has_offset=offset is not None,
-                )
-            )
-
+        # Resolve the offset once per timestamp with the same rule as on export, then join it to the rows.
         df = self._df
-
-        default_offset = self.projections.get(None)
-        dox, doy, doz, doyaw = self._offset_components(default_offset)
-
-        if frame_projections:
-            proj_df = pl.DataFrame(
-                frame_projections,
-                schema={
-                    "total_nanos": polars_schema["total_nanos"],
-                    "offset_x": pl.Float64,
-                    "offset_y": pl.Float64,
-                    "offset_z": pl.Float64,
-                    "offset_yaw": pl.Float64,
-                    "has_offset": pl.Boolean,
-                },
+        offset_rows = []
+        for nanos in df["total_nanos"].unique().to_list():
+            offset = offset_for_timestamp(self.projections, nanos)
+            offset_rows.append((nanos, *self._offset_components(offset), offset is not None))
+        offsets_df = pl.DataFrame(
+            offset_rows,
+            schema={
+                "total_nanos": polars_schema["total_nanos"],
+                "offset_x": pl.Float64,
+                "offset_y": pl.Float64,
+                "offset_z": pl.Float64,
+                "offset_yaw": pl.Float64,
+                "has_offset": pl.Boolean,
+            },
+            orient="row",
+        )
+        df = df.join(offsets_df, on="total_nanos", how="left")
+        n_without = df.select((~pl.col("has_offset")).sum()).item()
+        if 0 < n_without < df.height:
+            # Some rows carry an offset and others do not: the rows without one are treated as coordinates in the
+            # source CRS, which is almost never intended in a mixed recording.
+            warn(
+                f"{n_without} of {df.height} rows have no projection offset while other rows have one; "
+                "they are projected without offset."
             )
-            df = df.join(proj_df, on="total_nanos", how="left")
-            # Rows of frames without an entry get the default offset; an explicit None entry means no offset,
-            # whatever the default (as on export, see `_projection_for_timestamp`).
-            df = df.with_columns(
-                pl.lit(source_proj_string).alias("proj_string"),
-                pl.col("offset_x").fill_null(dox).alias("offset_x"),
-                pl.col("offset_y").fill_null(doy).alias("offset_y"),
-                pl.col("offset_z").fill_null(doz).alias("offset_z"),
-                pl.col("offset_yaw").fill_null(doyaw).alias("offset_yaw"),
-                pl.col("has_offset").fill_null(default_offset is not None).alias("has_offset"),
-            )
-            n_without = df.select((~pl.col("has_offset")).sum()).item()
-            if 0 < n_without < df.height:
-                # Some rows carry an offset and others do not: the rows without one are treated as coordinates in
-                # the source CRS, which is almost never intended in a mixed recording.
-                warn(
-                    f"{n_without} of {df.height} rows have no projection offset while other rows have one; "
-                    "they are projected without offset."
-                )
-            df = df.drop("has_offset")
-
-        else:
-            df = df.with_columns(
-                pl.lit(source_proj_string).alias("proj_string"),
-                pl.lit(dox).alias("offset_x"),
-                pl.lit(doy).alias("offset_y"),
-                pl.lit(doz).alias("offset_z"),
-                pl.lit(doyaw).alias("offset_yaw"),
-            )
+        df = df.drop("has_offset")
         source_crs = pyproj.CRS.from_string(source_proj_string)
-
-        if df.select(pl.col("proj_string").is_null().any()).item():
-            raise ValueError("Some rows do not have a projection string assigned.")
 
         # Store original values before applying offsets, when it is the first projection. All values below are
         # computed from the original columns, so a repeated call does not project twice. Columns are added one by
@@ -845,7 +808,6 @@ class Recording:
         # rotated. Projections used for maps are conformal, so one rotation holds for all directions.
         x_ahead, y_ahead = to_map_local(x + _ROTATION_PROBE_M, y)
         rotation = np.arctan2(y_ahead - y_new, x_ahead - x_new)
-        rotation = np.where(np.isfinite(rotation), rotation, 0.0)
         yaw_new = (yaw + rotation + np.pi) % (2 * np.pi) - np.pi
         cos_r, sin_r = np.cos(rotation), np.sin(rotation)
 
@@ -868,7 +830,7 @@ class Recording:
         df = bbx_to_polygon(df)
 
         # Remove temporary projection columns
-        df = df.drop("proj_string", "offset_x", "offset_y", "offset_z", "offset_yaw")
+        df = df.drop("offset_x", "offset_y", "offset_z", "offset_yaw")
 
         self._df = df
         return self
