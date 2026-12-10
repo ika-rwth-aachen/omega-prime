@@ -224,17 +224,14 @@ class Recording:
 
         return validated
 
-    def _projection_for_timestamp(
-        self,
-        total_nanos: int,
-        projections: dict[typing.Any, typing.Any] | None = None,
-    ) -> tuple[str | None, ProjectionOffset | None]:
+    def _source_proj_string(self, projections: dict[typing.Any, typing.Any] | None = None) -> str | None:
+        "CRS of the coordinates: the `proj_string` of the projections, otherwise the one of the attached map."
         projections = self.projections if projections is None else projections
-        source_proj_string = projections.get("proj_string")
-        if source_proj_string is None:
-            source_proj_string = getattr(self.map, "proj_string", None)
-
-        return source_proj_string, offset_for_timestamp(projections, total_nanos)
+        proj_string = projections.get("proj_string")
+        if proj_string is None and self.map is not None:
+            self._parse_map_projection()
+            proj_string = getattr(self.map, "proj_string", None)
+        return proj_string
 
     @staticmethod
     def get_moving_object_ground_truth(
@@ -445,11 +442,12 @@ class Recording:
         else:
             df_export = self._df_with_original_pose_for_export()
             projections = self.projections
+        source_proj_string = self._source_proj_string(projections)
         for [nanos], group_df in df_export.sort(["total_nanos"]).group_by("total_nanos", maintain_order=True):
             gt = self.get_moving_object_ground_truth(
                 nanos, group_df, host_vehicle_idx=self.host_vehicle_idx, validate=False
             )
-            source_proj_string, proj_offset = self._projection_for_timestamp(int(nanos), projections)
+            proj_offset = offset_for_timestamp(projections, int(nanos))
             if source_proj_string is not None:
                 gt.proj_string = source_proj_string
             if proj_offset is not None:
@@ -685,16 +683,11 @@ class Recording:
             elif r.map is None:
                 warn(f"No map could be found: {map_parsing}")
 
-        if r.projections and apply_proj:
-            source_proj_string = r.projections.get("proj_string")
-            if source_proj_string is None and r.map is not None:
-                r._parse_map_projection()
-                source_proj_string = getattr(r.map, "proj_string", None)
-            if source_proj_string is not None:
-                try:
-                    r.apply_projections()
-                except Exception:
-                    logging.warning("Failed to apply projections.", exc_info=True)
+        if apply_proj and r.projections and r._source_proj_string() is not None:
+            try:
+                r.apply_projections()
+            except Exception:
+                logging.warning("Failed to apply projections.", exc_info=True)
         return r
 
     def to_file(self, filepath, *, materialize_projection: bool = False):
@@ -727,11 +720,7 @@ class Recording:
         if self._df.height == 0:
             return self
 
-        source_proj_string = self.projections.get("proj_string")
-        if source_proj_string is None and self.map is not None:
-            self._parse_map_projection()
-            source_proj_string = getattr(self.map, "proj_string", None)
-
+        source_proj_string = self._source_proj_string()
         if source_proj_string is None:
             raise ValueError("No proj_string information available on the recording or attached map.")
 

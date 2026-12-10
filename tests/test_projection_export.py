@@ -11,6 +11,7 @@ from typer.testing import CliRunner
 from omega_prime import MapOdr, Recording
 from omega_prime.cli import app
 from omega_prime.map import ProjectionOffset
+from omega_prime.recording import offset_for_timestamp
 
 
 SOURCE_PROJECTION = "+proj=utm +zone=32 +datum=WGS84 +units=m +no_defs"
@@ -388,7 +389,7 @@ def test_apply_projections_uses_zero_offset_for_explicit_none_frame():
     # The frame with an explicit None is not shifted, matching the export, which writes no offset for it.
     assert df["x"][1] == pytest.approx(rows[1]["x"], abs=1e-6)
     assert df["x"][0] == pytest.approx(rows[0]["x"] + 100.0, abs=1e-6)
-    assert recording._projection_for_timestamp(rows[1]["total_nanos"])[1] is None
+    assert offset_for_timestamp(recording.projections, rows[1]["total_nanos"]) is None
 
 
 def test_apply_projections_rotates_motion_independent_of_yaw():
@@ -566,3 +567,16 @@ def test_from_file_skips_projection_without_proj_string(tmp_path):
     reloaded = Recording.from_file(source, apply_proj=True)
     assert reloaded.df["x"].item() == pytest.approx(10.0)
     assert "x_original" not in reloaded.df.columns
+
+
+def test_export_takes_proj_string_from_unparsed_map():
+    # Without an own proj_string the coordinates are in the map's CRS, whether or not the map was parsed before.
+    recording = Recording(
+        moving_rows(0.0),
+        map=MapOdr.create(open_drive(LOCAL_TMERC), name="tmerc"),
+        projections={None: ProjectionOffset(x=1.0, y=2.0)},
+    )
+
+    gt = next(recording.to_osi_gts())
+
+    assert gt.proj_string == LOCAL_TMERC

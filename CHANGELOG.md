@@ -9,6 +9,7 @@
 - `Recording.apply_projections` computes from the `*_original` columns: a repeated call no longer projects the positions and rotates the directions twice.
 - `Recording.apply_projections` keeps nulls in `x`, `y`, `yaw`, `vel_*` and `acc_*`; a vector with a missing component is null in both components.
 - Frame numbers follow `total_nanos` in ascending order.
+- `Recording.to_osi_gts` (`.mcap` export) writes the map's `proj_string` for a recording without an own `proj_string` also when the map was not parsed before.
 
 # 0.3.8
 
