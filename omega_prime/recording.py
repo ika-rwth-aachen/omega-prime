@@ -133,10 +133,9 @@ class Recording:
 
     _MovingObjectClass: typing.ClassVar = MovingObject
 
-    def _source_proj_string(self, projections: dict[typing.Any, typing.Any] | None = None) -> str | None:
+    def _source_proj_string(self) -> str | None:
         "CRS of the coordinates: the `proj_string` of the projections, otherwise the one of the attached map."
-        projections = self.projections if projections is None else projections
-        proj_string = projections.get("proj_string")
+        proj_string = self.projections.get("proj_string")
         if proj_string is None and self.map is not None:
             self._parse_map_projection()
             proj_string = getattr(self.map, "proj_string", None)
@@ -322,6 +321,15 @@ class Recording:
             projections[None] = target_offset
         return projections
 
+    def _export_view(self, materialize_projection: bool) -> tuple[pl.DataFrame, dict[typing.Any, typing.Any]]:
+        """
+        Moving objects and projection metadata to export: the projected coordinates described by the map's projection
+        if `materialize_projection`, otherwise the values from before the projection with the recording's metadata.
+        """
+        if materialize_projection:
+            return self._df, self._materialized_projection_metadata()
+        return restore_originals(self._df), self.projections
+
     def to_osi_gts(
         self, *, materialize_projection: bool = False
     ) -> typing.Generator[betterosi.GroundTruth, None, None]:
@@ -332,13 +340,9 @@ class Recording:
         describe them using the attached map's projection metadata.
         """
         first_iteration = True
-        if materialize_projection:
-            df_export = self._df
-            projections = self._materialized_projection_metadata()
-        else:
-            df_export = restore_originals(self._df)
-            projections = self.projections
-        source_proj_string = self._source_proj_string(projections)
+        df_export, projections = self._export_view(materialize_projection)
+        # The materialized metadata always names the map's CRS; the recording's may leave it to the map.
+        source_proj_string = projections.get("proj_string") or self._source_proj_string()
         for [nanos], group_df in df_export.sort(["total_nanos"]).group_by("total_nanos", maintain_order=True):
             gt = self.get_moving_object_ground_truth(
                 nanos, group_df, host_vehicle_idx=self.host_vehicle_idx, validate=False
@@ -508,11 +512,10 @@ class Recording:
         if self.host_vehicle_idx is not None:
             metadata[b"host_vehicle_idx"] = str(self.host_vehicle_idx).encode()
         proj_meta = {}
-        projections = self._materialized_projection_metadata() if materialize_projection else self.projections
+        df_export, projections = self._export_view(materialize_projection)
         encoded_projections = encode_projections(projections)
         if encoded_projections:
             proj_meta[b"projections_json"] = encoded_projections
-        df_export = self._df if materialize_projection else restore_originals(self._df)
         to_drop = ["frame"]
         optional_cols = [
             "polygon",
