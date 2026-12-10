@@ -25,7 +25,6 @@ from .projection import (
     decode_projections,
     encode_projections,
     offset_for_timestamp,
-    offsets_table,
     project_moving_objects,
     validate_projections,
     wrap_angle,
@@ -637,29 +636,13 @@ class Recording:
         if source_proj_string is None:
             raise ValueError("No proj_string information available on the recording or attached map.")
 
-        source_crs = pyproj.CRS.from_string(source_proj_string)
-
-        df = self._df.join(offsets_table(self.projections, self._df["total_nanos"]), on="total_nanos", how="left")
-        n_without = df.select((~pl.col("has_offset")).sum()).item()
-        if 0 < n_without < df.height:
-            # Some rows carry an offset and others do not: the rows without one are treated as coordinates in the
-            # source CRS, which is almost never intended in a mixed recording.
-            warn(
-                f"{n_without} of {df.height} rows have no projection offset while other rows have one; "
-                "they are projected without offset."
-            )
-        df = df.drop("has_offset")
-        # Keep the values from before the first projection; everything below is computed from them.
-        df = df.with_columns(
-            pl.col(base).alias(orig) for orig, base in ORIGINAL_COLUMNS.items() if orig not in df.columns
-        )
-
         self._parse_map_projection()
         target_crs = self.map.projection
         if not target_crs:
             raise ValueError("Map does not have a valid projection defined.")
-        df = project_moving_objects(df, source_crs, target_crs, self.map.proj_offset)
-
+        df = project_moving_objects(
+            self._df, self.projections, pyproj.CRS.from_string(source_proj_string), target_crs, self.map.proj_offset
+        )
         self._df = bbx_to_polygon(df)
         return self
 

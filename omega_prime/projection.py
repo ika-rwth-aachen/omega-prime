@@ -8,6 +8,7 @@ work without a `Recording` or a map.
 
 import json
 import typing
+from warnings import warn
 
 import numpy as np
 import polars as pl
@@ -19,7 +20,8 @@ from .map import ProjectionOffset
 DIRECTIONAL_COLUMNS = ("yaw", "vel_x", "vel_y", "acc_x", "acc_y")
 # Columns that keep the values from before a projection, mapped to their base column.
 ORIGINAL_COLUMNS = {f"{base}_original": base for base in ("x", "y", "z", *DIRECTIONAL_COLUMNS)}
-OFFSET_COLUMNS = ("offset_x", "offset_y", "offset_z", "offset_yaw")
+# Per-row frame offset, joined in and dropped again by `project_moving_objects`.
+_OFFSET_COLUMNS = ("offset_x", "offset_y", "offset_z", "offset_yaw")
 
 
 def offset_components(offset: ProjectionOffset | None) -> tuple[float, float, float, float]:
@@ -97,7 +99,7 @@ def offset_for_timestamp(projections: dict[typing.Any, typing.Any], total_nanos:
     return projections.get(None)
 
 
-def offsets_table(projections: dict[typing.Any, typing.Any], total_nanos: pl.Series) -> pl.DataFrame:
+def _offsets_table(projections: dict[typing.Any, typing.Any], total_nanos: pl.Series) -> pl.DataFrame:
     """
     One row per unique timestamp with its offset (`offset_x`, `offset_y`, `offset_z`, `offset_yaw`, zeros without
     one) and `has_offset`.
@@ -108,7 +110,7 @@ def offsets_table(projections: dict[typing.Any, typing.Any], total_nanos: pl.Ser
     return pl.DataFrame(
         [
             nanos,
-            *(pl.Series(name, components[:, i], dtype=pl.Float64) for i, name in enumerate(OFFSET_COLUMNS)),
+            *(pl.Series(name, components[:, i], dtype=pl.Float64) for i, name in enumerate(_OFFSET_COLUMNS)),
             pl.Series("has_offset", [offset is not None for offset in offsets], dtype=pl.Boolean),
         ]
     )
@@ -126,6 +128,7 @@ def _rotate(x, y, cos, sin):
 
 def project_moving_objects(
     df: pl.DataFrame,
+    projections: dict[typing.Any, typing.Any],
     source_crs: pyproj.CRS,
     target_crs: pyproj.CRS,
     map_offset: ProjectionOffset | None,
@@ -133,13 +136,24 @@ def project_moving_objects(
     """
     Transform moving objects from their recording frame into the local frame of a map.
 
-    Reads the `*_original` columns and the frame offset per row (`offset_x`, `offset_y`, `offset_z`, `offset_yaw`),
-    writes `x`, `y`, `z`, `yaw`, `vel_x`/`vel_y` and `acc_x`/`acc_y` and drops the offset columns. Chain: recording
-    frame -> source CRS (frame offset) -> target CRS -> map frame (map offset). Directions are rotated by the frame
-    offset yaw, the map offset yaw and the grid convergence between both CRS; velocities and accelerations are
-    rotated, not scaled. Nulls stay null; a vector with a missing component and the directions of a row without a
-    position are null.
+    Chain: recording frame -> source CRS (frame offset from `projections`) -> target CRS -> map frame (map offset).
+    Writes `x`, `y`, `z`, `yaw`, `vel_x`/`vel_y` and `acc_x`/`acc_y` and keeps the values from before the first
+    projection in the `*_original` columns; it always computes from these, so a repeated call does not project twice.
+    Directions are rotated by the frame offset yaw, the map offset yaw and the grid convergence between both CRS;
+    velocities and accelerations are rotated, not scaled. Nulls stay null; a vector with a missing component and the
+    directions of a row without a position are null. Warns if some rows get a frame offset and others none.
     """
+    df = df.with_columns(pl.col(base).alias(orig) for orig, base in ORIGINAL_COLUMNS.items() if orig not in df.columns)
+    df = df.join(_offsets_table(projections, df["total_nanos"]), on="total_nanos", how="left")
+    n_without = df["has_offset"].not_().sum()
+    if 0 < n_without < df.height:
+        # Rows without an offset are treated as coordinates in the source CRS, which is almost never intended in a
+        # recording whose other rows carry one.
+        warn(
+            f"{n_without} of {df.height} rows have no projection offset while other rows have one; "
+            "they are projected without offset."
+        )
+
     transformer = pyproj.Transformer.from_crs(source_crs, target_crs)
     m_ox, m_oy, m_oz, m_oyaw = offset_components(map_offset)
 
@@ -177,4 +191,4 @@ def project_moving_objects(
     return df.with_columns(
         (pl.col("z_original") + pl.col("offset_z") - m_oz).alias("z"),
         *(pl.Series(name=c, values=v, dtype=pl.Float64).fill_nan(None) for c, v in new_values.items()),
-    ).drop(*OFFSET_COLUMNS)
+    ).drop(*_OFFSET_COLUMNS, "has_offset")

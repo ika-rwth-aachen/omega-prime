@@ -492,24 +492,23 @@ def test_project_moving_objects_without_recording():
     crs = pyproj.CRS.from_string(LOCAL_TMERC)
     df = pl.DataFrame(
         {
-            "x_original": [1.0, None],
-            "y_original": [0.0, 0.0],
-            "z_original": [2.0, 2.0],
-            "yaw_original": [0.1, 0.1],
-            "vel_x_original": [3.0, 3.0],
-            "vel_y_original": [0.0, 0.0],
-            "acc_x_original": [0.0, 0.0],
-            "acc_y_original": [1.0, 1.0],
-            "offset_x": [10.0, 10.0],
-            "offset_y": [20.0, 20.0],
-            "offset_z": [1.0, 1.0],
-            "offset_yaw": [0.5, 0.5],
+            "total_nanos": [0, 1],
+            "x": [1.0, None],
+            "y": [0.0, 0.0],
+            "z": [2.0, 2.0],
+            "yaw": [0.1, 0.1],
+            "vel_x": [3.0, 3.0],
+            "vel_y": [0.0, 0.0],
+            "acc_x": [0.0, 0.0],
+            "acc_y": [1.0, 1.0],
         }
     )
+    projections = {None: ProjectionOffset(x=10.0, y=20.0, z=1.0, yaw=0.5)}
 
-    out = project_moving_objects(df, crs, crs, ProjectionOffset(x=4.0, y=5.0, z=0.5))
+    out = project_moving_objects(df, projections, crs, crs, ProjectionOffset(x=4.0, y=5.0, z=0.5))
 
-    assert not set(out.columns) & {"offset_x", "offset_y", "offset_z", "offset_yaw"}
+    assert set(out.columns) == set(df.columns) | {f"{c}_original" for c in df.columns if c != "total_nanos"}
+    assert out.select("x_original", "yaw_original").equals(df.select(x_original="x", yaw_original="yaw"))
     row = out.row(0, named=True)
     assert row["x"] == pytest.approx(10.0 + math.cos(0.5) - 4.0, abs=1e-6)
     assert row["y"] == pytest.approx(20.0 + math.sin(0.5) - 5.0, abs=1e-6)
