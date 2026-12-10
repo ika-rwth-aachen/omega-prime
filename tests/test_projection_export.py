@@ -10,7 +10,7 @@ from typer.testing import CliRunner
 from omega_prime import MapOdr, Recording
 from omega_prime.cli import app
 from omega_prime.map import ProjectionOffset
-from omega_prime.recording import offset_for_timestamp, wrap_angle
+from omega_prime.projection import offset_for_timestamp, project_moving_objects, wrap_angle
 
 
 SOURCE_PROJECTION = "+proj=utm +zone=32 +datum=WGS84 +units=m +no_defs"
@@ -485,3 +485,36 @@ def test_export_takes_proj_string_from_unparsed_map():
     gt = next(recording.to_osi_gts())
 
     assert gt.proj_string == LOCAL_TMERC
+
+
+def test_project_moving_objects_without_recording():
+    # Same CRS on both sides: only the frame offset (yaw 0.5, shift) and the map offset (shift) act.
+    crs = pyproj.CRS.from_string(LOCAL_TMERC)
+    df = pl.DataFrame(
+        {
+            "x_original": [1.0, None],
+            "y_original": [0.0, 0.0],
+            "z_original": [2.0, 2.0],
+            "yaw_original": [0.1, 0.1],
+            "vel_x_original": [3.0, 3.0],
+            "vel_y_original": [0.0, 0.0],
+            "acc_x_original": [0.0, 0.0],
+            "acc_y_original": [1.0, 1.0],
+            "offset_x": [10.0, 10.0],
+            "offset_y": [20.0, 20.0],
+            "offset_z": [1.0, 1.0],
+            "offset_yaw": [0.5, 0.5],
+        }
+    )
+
+    out = project_moving_objects(df, crs, crs, ProjectionOffset(x=4.0, y=5.0, z=0.5))
+
+    assert not set(out.columns) & {"offset_x", "offset_y", "offset_z", "offset_yaw"}
+    row = out.row(0, named=True)
+    assert row["x"] == pytest.approx(10.0 + math.cos(0.5) - 4.0, abs=1e-6)
+    assert row["y"] == pytest.approx(20.0 + math.sin(0.5) - 5.0, abs=1e-6)
+    assert row["z"] == pytest.approx(2.5)
+    assert row["yaw"] == pytest.approx(0.6, abs=1e-6)
+    assert (row["vel_x"], row["vel_y"]) == pytest.approx((3 * math.cos(0.5), 3 * math.sin(0.5)), abs=1e-6)
+    assert (row["acc_x"], row["acc_y"]) == pytest.approx((-math.sin(0.5), math.cos(0.5)), abs=1e-6)
+    assert all(out.row(1, named=True)[c] is None for c in ("x", "y", "yaw", "vel_x", "acc_y"))
