@@ -2,7 +2,8 @@
 
 - `Recording` reads, stores and writes the OSI `EnvironmentalConditions` of a recording (MCAP and Parquet), see `Recording.environmental_conditions`, `Recording.set_environmental_conditions` and `Recording.environmental_conditions_df`.
   `environmental_conditions_df` gives null for a field that is not set and the value for a field set to 0; `omega_prime.environmental_conditions.from_row` turns a row back into conditions, `runs` merges equal consecutive conditions and `precipitation_references` builds the `source_reference` entries of a measured precipitation.
-  Subclasses of `Recording` get the conditions as keyword argument `environmental_conditions` of `__init__` (from `from_file`, `from_osi_gts`, `from_parquet` and `interpolate`), like `traffic_light_states`.
+  Breaking: `from_file`, `from_osi_gts` and `from_parquet` pass the conditions to `__init__` as keyword argument `environmental_conditions`, and `interpolate` passes `projections`, `traffic_light_states` and `environmental_conditions` (in 0.3.9 only `df`, `map` and `host_vehicle_idx`).
+  A subclass of `Recording` has to accept these arguments, e.g. by passing `**kwargs` on to `Recording.__init__`.
 - `Recording.interpolate` returns the recording and keeps traffic light states, environmental conditions and projections.
   The original pose and motion (`x/y/z/yaw/vel_x/vel_y/acc_x/acc_y_original`) are interpolated in the source CRS and kept, so a normal export after `interpolate` restores all of them.
 - `Recording.interpolate` takes type, subtype and role from the nearest sample in time linear in the samples of a track; the distance matrix of all pairs did not fit into memory for a long track.
