@@ -394,6 +394,21 @@ def test_apply_projections_ignores_the_unit_if_the_map_has_the_same_crs():
     assert df["yaw"].to_list() == pytest.approx([0.8] * 3)
 
 
+def test_from_file_raises_a_failed_projection_only_on_request(tmp_path):
+    north_east = LOCAL_TMERC.replace("+no_defs", "+axis=neu +no_defs")  # mirrors the coordinates
+    source = tmp_path / "northing_first.parquet"
+    Recording(
+        moving_rows(0.3),
+        map=MapOdr.create(open_drive(LOCAL_TMERC), name="tmerc"),
+        projections={"proj_string": north_east, None: ProjectionOffset(x=5.0, y=-3.0)},
+    ).to_parquet(source)
+
+    with pytest.warns(UserWarning, match="Failed to apply projections"):
+        assert not Recording.from_file(source)._is_projected
+    with pytest.raises(ValueError, match="mirrors"):
+        Recording.from_file(source, raise_projection_errors=True)
+
+
 def test_export_after_projection_restores_original_directions(tmp_path):
     rows = moving_rows(0.7)
     recording = Recording(
@@ -705,10 +720,10 @@ def test_project_moving_objects_rejects_incomplete_originals():
 
 
 def test_can_apply_projections():
-    assert make_recording(apply=False).can_apply_projections
+    assert make_recording(apply=False)._can_apply_projections
     # no projection metadata
-    assert not Recording(moving_rows(0.0, n=1)).can_apply_projections
+    assert not Recording(moving_rows(0.0, n=1))._can_apply_projections
     # offsets, but no source CRS on the recording or a map (like an ego-local recording without georeference)
     assert not Recording(
         moving_rows(0.0, n=1), projections={None: ProjectionOffset(1.0, 2.0, 0.0, 0.0)}
-    ).can_apply_projections
+    )._can_apply_projections

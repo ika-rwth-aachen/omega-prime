@@ -6,7 +6,10 @@ import pytest
 
 import omega_prime
 from omega_prime import environmental_conditions as envc
-from omega_prime.recording import PRECIPITATION_AMOUNT_REFERENCE_TYPE, PRECIPITATION_INTENSITY_REFERENCE_TYPE
+from omega_prime.environmental_conditions import (
+    PRECIPITATION_AMOUNT_REFERENCE_TYPE,
+    PRECIPITATION_INTENSITY_REFERENCE_TYPE,
+)
 
 from .recording_helpers import EC, HEAVY, MODERATE, KwargsRecording, Fog, Precipitation, load, set_time_varying
 

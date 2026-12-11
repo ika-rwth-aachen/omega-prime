@@ -592,6 +592,7 @@ class Recording:
         parse_map: bool = False,
         step_size: float = 0.01,
         apply_proj: bool = True,
+        raise_projection_errors: bool = False,
         **kwargs,
     ) -> "Recording":
         """Load a Recording from a file. Supports `.parquet`, `.osi` and `.mcap` files.
@@ -602,8 +603,11 @@ class Recording:
             validate (bool): Whether to validate the data against the schema.
             parse_map (bool): Whether to create python objects from the map data or just load it.
             step_size (float): Step size for map parsing, if applicable (Used for ASAM OpenDRIVE).
-            apply_proj (bool): Whether to apply projection transformations to the recording's moving object data. If
-                that fails, a warning is issued and the recording keeps its unprojected values.
+            apply_proj (bool): Whether to apply projection transformations to the recording's moving object data.
+                They are applied if the recording carries projection metadata and its source CRS is known (its own
+                `proj_string` or that of the map).
+            raise_projection_errors (bool): Raise if applying the projections fails, instead of issuing a warning
+                and returning the unprojected recording.
 
         Returns:
             Recording (Recording): The loaded Recording object.
@@ -635,10 +639,12 @@ class Recording:
             elif r.map is None:
                 warn(f"No map could be found: {map_parsing}")
 
-        if apply_proj and r.can_apply_projections:
+        if apply_proj and r._can_apply_projections:
             try:
                 r.apply_projections()
             except Exception as e:
+                if raise_projection_errors:
+                    raise
                 # Loading still succeeds, but the unprojected values do not fit the map: make that visible.
                 # Python shows a repeated text only once, so name the file.
                 warn(
@@ -660,11 +666,9 @@ class Recording:
         raise ValueError(f"Unsupported file suffix `{suffix}`. Expected one of: `.parquet`, `.mcap`.")
 
     @property
-    def can_apply_projections(self) -> bool:
-        """
-        Whether the recording carries projection metadata and its source CRS is known (its own `proj_string` or that of
-        the map), the condition under which `from_file(apply_proj=True)` calls `apply_projections()`.
-        """
+    def _can_apply_projections(self) -> bool:
+        "Whether the recording carries projection metadata and its source CRS is known (`from_file(apply_proj=True)`)."
+
         return bool(self.projections) and self._source_proj_string() is not None
 
     def apply_projections(self):
@@ -723,18 +727,10 @@ class Recording:
             new_df["total_nanos"].unique().sort().to_numpy(),
             crop,
         )
-        frame_offsets = {k: v for k, v in self.projections.items() if isinstance(k, int)}
-        projections = {k: v for k, v in self.projections.items() if not isinstance(k, int)} | move(frame_offsets)
+        per_timestamp = self._per_timestamp_kwargs(move)
         if originals:
-            new_df = source_to_originals(new_df, row_offsets(projections, new_df["total_nanos"]))
-        self.__init__(
-            df=new_df,
-            map=self.map,
-            host_vehicle_idx=self.host_vehicle_idx,
-            projections=projections,
-            traffic_light_states=move(self.traffic_light_states),
-            environmental_conditions=move(self.environmental_conditions),
-        )
+            new_df = source_to_originals(new_df, row_offsets(per_timestamp["projections"], new_df["total_nanos"]))
+        self.__init__(df=new_df, map=self.map, host_vehicle_idx=self.host_vehicle_idx, **per_timestamp)
         return self
 
     def cut_to_timespan(self, start: int | None = None, end: int | None = None) -> "Recording":
@@ -753,15 +749,26 @@ class Recording:
             df = df.filter(pl.col("total_nanos") >= start)
         if end is not None:
             df = df.filter(pl.col("total_nanos") <= end)
-        frame_offsets = {k: v for k, v in self.projections.items() if isinstance(k, int)}
         return type(self)(
             # the shapely polygons are built again from the bounding boxes
             df.drop("polygon", strict=False),
             map=self.map,
             host_vehicle_idx=self.host_vehicle_idx,
-            projections={k: v for k, v in self.projections.items() if not isinstance(k, int)} | cut(frame_offsets),
-            traffic_light_states=cut(self.traffic_light_states),
-            environmental_conditions=cut(self.environmental_conditions),
+            **self._per_timestamp_kwargs(cut),
+        )
+
+    def _per_timestamp_kwargs(self, transform: typing.Callable[[dict], dict]) -> dict[str, dict]:
+        """
+        The information of the recording that is keyed by `total_nanos`, with `transform` applied to each mapping, as
+        keyword arguments of `__init__`: the frame offsets of the projections (their `proj_string` and default offset
+        are kept), the traffic light states and the environmental conditions.
+        """
+        frame_offsets = {k: v for k, v in self.projections.items() if isinstance(k, int)}
+        other = {k: v for k, v in self.projections.items() if not isinstance(k, int)}
+        return dict(
+            projections=other | transform(frame_offsets),
+            traffic_light_states=transform(self.traffic_light_states),
+            environmental_conditions=transform(self.environmental_conditions),
         )
 
     def _create_legend(self, ax):

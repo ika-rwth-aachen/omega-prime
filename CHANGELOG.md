@@ -4,9 +4,12 @@ Long recordings (a continuous drive of several minutes on a long ASAM OpenDRIVE 
 memory. Results without the new parameters are unchanged (for equal predicted timegaps the reported object
 timestamp `p_timegaps.total_nanos` depends on row order, as it did before).
 
-- `Locator`: building it and locating points take time linear in the vertices of a lane, not quadratic. The vertex
-  distances come from the segment lengths, `needs_angle_adjustment` from the first vertex (it decides the result for
-  all of them), and lanes are tested as prepared geometries after a bounding-box query of the tree.
+- `Locator`: building it and locating points take time linear in the vertices of a lane, not quadratic. Lanes are
+  tested as prepared geometries after a bounding-box query of the tree. `needs_angle_adjustment` was decided by the
+  first vertex of the line, which lies at distance 0, so it is now the test `lon_distances >= epsi` itself; the vertex
+  distances are no longer computed. Breaking: `needs_angle_adjustment(lon_distances)` takes only the distances along
+  the line, `xy2st` has no parameter `line_point_distances`, and `Locator.lane_point_distances` and
+  `ShapelyTrajectoryTools.get_line_point_distances` are gone. Results are unchanged.
 - `timegaps`: only the columns it uses go into the cross join with the time window (which polars runs as a
   range join); it carried every column of both sides before. The expression is unchanged, so are the results.
   The intermediate property `crossed` therefore only holds `idx`, `total_nanos`, `geometry`, `distance_traveled`
@@ -18,10 +21,8 @@ timestamp `p_timegaps.total_nanos` depends on row order, as it did before).
   recording of the same class. Traffic light states, environmental conditions and the frame offsets of the projections
   are cut with the moving objects, and a projected recording keeps its `*_original` columns together with the
   projection metadata, so its export stays correct.
-- `Recording.can_apply_projections`: whether the recording carries projection metadata and a known source CRS, the
-  condition under which `from_file(apply_proj=True)` projects. `from_file` logs a failed projection and goes on with
-  the unprojected recording; a caller that must not do so loads with `apply_proj=False` and calls `apply_projections()`
-  if `can_apply_projections`.
+- `Recording.from_file(raise_projection_errors=True)` raises if applying the projections fails. By default it
+  issues a `UserWarning` and goes on with the unprojected recording, as before.
 
 # 0.3.10
 
