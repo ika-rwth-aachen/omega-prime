@@ -110,20 +110,6 @@ class ShapelyTrajectoryTools:
             return None
 
     @classmethod
-    def get_line_point_distances(cls, l: shapely.LineString):
-        """
-        Distance along `l` of each of its vertices: the summed length of the segments before it.
-
-        Projecting the vertices onto the line (`line_locate_point`) gives the same for a line that does not run
-        back over itself, but takes time quadratic in the number of vertices - hours for a lane of a long road.
-        Only the smallest distance is used (`needs_angle_adjustment()`), and that is 0 either way.
-        """
-        coords = shapely.get_coordinates(l)
-        if len(coords) == 0:
-            return np.zeros(0)
-        return np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(coords, axis=0).T))])
-
-    @classmethod
     def st2xy(cls, l: shapely.LineString, s, t, return_heading_of_ref_at_st=False):
         ref_points_after = l.interpolate(np.clip(s + cls.epsi, 0, l.length))
         ref_points = l.interpolate(np.clip(s, 0, l.length))
@@ -142,17 +128,18 @@ class ShapelyTrajectoryTools:
             return x, y
 
     @classmethod
-    def needs_angle_adjustment(cls, lane_point_distance, lon_distances):
-        # The condition holds for some vertex exactly if it holds for the one with the smallest distance, so that
-        # one decides - the same result as the full vertex x point matrix, which does not fit into memory for a
-        # long lane. As written, it holds for nearly every point beyond the start of the line.
-        if len(lane_point_distance) == 0:
-            return np.zeros(np.shape(lon_distances), dtype=bool)
-        lpd = np.min(lane_point_distance)
-        return np.logical_and(lpd + cls.epsi <= lon_distances, lpd - cls.epsi <= lon_distances)
+    def needs_angle_adjustment(cls, lon_distances):
+        """
+        Which points get their lateral sign corrected at a vertex: those more than `epsi` along the line.
+
+        This was a test against the distance of every vertex of the line, and it held for a point as soon as it held
+        for the first vertex, which lies at distance 0. As written it holds for nearly every point beyond the start
+        of the line; whether it should test the nearest vertex is an open question.
+        """
+        return np.asarray(lon_distances) >= cls.epsi
 
     @classmethod
-    def xy2st(cls, l: shapely.LineString, x_or_xy, y=None, line_point_distances=None):
+    def xy2st(cls, l: shapely.LineString, x_or_xy, y=None):
         if y is None:
             xy_points = np.asarray(x_or_xy)
         else:
@@ -191,11 +178,7 @@ class ShapelyTrajectoryTools:
         lat_distances = l.distance(valid_xy_points) * (-is_driver_side_of_centerline.astype(int) * 2 + 1)
 
         delta_s = np.zeros_like(lon_distances)
-        if line_point_distances is None:
-            lane_point_distances = cls.get_line_point_distances(l)
-        else:
-            lane_point_distances = line_point_distances
-        delta_s_idxs = cls.needs_angle_adjustment(lane_point_distances, lon_distances)
+        delta_s_idxs = cls.needs_angle_adjustment(lon_distances)
         if np.sum(delta_s_idxs) > 0:
             points = np.stack([p.centroid.coords for p in valid_xy_points[delta_s_idxs]])[:, 0, :2]
             lon_dist_to_fix = lon_distances[delta_s_idxs]
@@ -268,7 +251,6 @@ class Locator:
     all_lanes: Any  # array of all lanes
     external2internal_laneid: dict[Any, int] = field(init=False)
     internal2external_laneid: list[Any] = field(init=False)
-    lane_point_distances: list = field(init=False)
     str_tree: shapely.STRtree = field(init=False)
     extended_centerlines: list[shapely.LineString] = field(init=False)
 
@@ -303,10 +285,6 @@ class Locator:
             self.str_tree = shapely.STRtree([l.polygon for l in self.all_lanes])
         else:
             self.str_tree = shapely.STRtree([l.centerline for l in self.all_lanes])
-        self.lane_point_distances = [
-            np.unique(ShapelyTrajectoryTools.get_line_point_distances(cl)) for cl in self.extended_centerlines
-        ]
-
         self.g = self._get_routing_graph()
 
     def get_route(self, start_id, end_id):
@@ -355,10 +333,7 @@ class Locator:
             assert xys.shape[1] == 2
             xys = shapely.points(xys)
         lid = self.external2internal_laneid[lane_id] if not internal_id else lane_id
-        lane_point_distances = self.lane_point_distances[lid]
-        sts = ShapelyTrajectoryTools.xy2st(
-            self.extended_centerlines[lid], x_or_xy=xys, line_point_distances=lane_point_distances
-        )
+        sts = ShapelyTrajectoryTools.xy2st(self.extended_centerlines[lid], x_or_xy=xys)
         sts[:, 0] -= ShapelyTrajectoryTools.l_append
         return sts
 

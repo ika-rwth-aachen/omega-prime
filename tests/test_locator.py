@@ -111,34 +111,22 @@ def test_short_lane_is_extended_along_its_own_geometry():
     assert np.allclose(start, [-l_append, 0.0]) and np.allclose(end, [0.04 + l_append, 0.0])
 
 
-def test_line_point_distances_are_the_projections_of_the_vertices():
-    # a curved line: each vertex lies on the line at the summed length of the segments before it
-    angles = np.linspace(0, np.pi / 2, 50)
-    line = shapely.LineString(np.column_stack([100 * np.cos(angles), 100 * np.sin(angles)]))
-    expected = shapely.line_locate_point(line, shapely.points(line.coords))
-    np.testing.assert_allclose(ShapelyTrajectoryTools.get_line_point_distances(line), expected, rtol=0, atol=1e-9)
-    assert ShapelyTrajectoryTools.get_line_point_distances(shapely.LineString()).size == 0
-
-
-def _needs_angle_adjustment_matrix(lane_point_distance, lon_distances):
-    "the vertex x point matrix that `needs_angle_adjustment` used to build"
-    lpd = lane_point_distance[:, np.newaxis]
+def _needs_angle_adjustment_matrix(line, lon_distances):
+    "the vertex x point matrix that `needs_angle_adjustment` built: the distance of every vertex of the line"
+    lpd = shapely.line_locate_point(line, shapely.points(line.coords))[:, np.newaxis]
     epsi = ShapelyTrajectoryTools.epsi
     return np.any(np.logical_and(lpd + epsi <= lon_distances, lpd - epsi <= lon_distances), axis=0)
 
 
-@pytest.mark.parametrize("first_vertex", [0.0, 3.0])
-def test_needs_angle_adjustment_matches_the_full_matrix(first_vertex):
+def test_needs_angle_adjustment_matches_the_full_matrix():
     rng = np.random.default_rng(0)
-    lpd = np.sort(np.concatenate([[first_vertex], rng.uniform(first_vertex, 50, 30)]))
+    angles = np.linspace(0, np.pi / 2, 50)
+    line = shapely.LineString(np.column_stack([100 * np.cos(angles), 100 * np.sin(angles)]))
     epsi = ShapelyTrajectoryTools.epsi
-    s = np.concatenate(
-        [[np.nan, -1, first_vertex, first_vertex + epsi / 2, first_vertex + epsi], rng.uniform(-5, 55, 500)]
-    )
+    s = np.concatenate([[np.nan, -1, 0.0, epsi / 2, epsi], rng.uniform(-5, line.length + 5, 500)])
     np.testing.assert_array_equal(
-        ShapelyTrajectoryTools.needs_angle_adjustment(lpd, s), _needs_angle_adjustment_matrix(lpd, s)
+        ShapelyTrajectoryTools.needs_angle_adjustment(s), _needs_angle_adjustment_matrix(line, s)
     )
-    assert not ShapelyTrajectoryTools.needs_angle_adjustment(np.array([]), s).any()
 
 
 def test_lane_query_matches_the_tree_predicate():
