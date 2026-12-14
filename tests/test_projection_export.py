@@ -274,8 +274,10 @@ def test_apply_projections_maps_directions_through_transformation_that_does_not_
     # Spherical Mercator -> equirectangular at 60 deg N: the x axis keeps its direction, but a 45 deg course ends up at
     # atan(cos(60 deg)) = 26.57 deg, so no single rotation fits all directions. The directions must follow the
     # projected positions anyway, and the distortion of the bounding boxes is worth a warning.
+    # The equirectangular projection is on the sphere of EPSG:3857: with +datum=WGS84, newer PROJ (9.8 in pyproj 3.8,
+    # not yet 9.5) uses the ellipsoidal formula, which turns the course by another 0.02 deg.
     mercator_60n = ProjectionOffset(x=0.0, y=6378137.0 * math.log(math.tan(math.pi / 4 + math.radians(30))))
-    equirectangular = "+proj=eqc +lat_ts=0 +lon_0=0 +datum=WGS84 +units=m +no_defs"
+    equirectangular = "+proj=eqc +lat_ts=0 +lon_0=0 +R=6378137 +units=m +no_defs"
     recording = Recording(
         moving_rows(math.radians(45)),
         map=MapOdr.create(open_drive(equirectangular), name="eqc"),
