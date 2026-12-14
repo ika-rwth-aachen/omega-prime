@@ -477,6 +477,23 @@ def test_frame_numbers_follow_time():
     assert frames == [0, 1, 2, 3, 4]
 
 
+def test_from_file_warns_if_projection_fails(tmp_path):
+    # The map has no projection: loading succeeds, but the unprojected values must not pass silently.
+    source = tmp_path / "map_without_projection.parquet"
+    rows = moving_rows(0.0)
+    Recording(
+        rows,
+        map=MapOdr.create("<OpenDRIVE><header/></OpenDRIVE>", name="no_projection"),
+        projections={"proj_string": UTM_32N, None: UTM_ORIGIN},
+    ).to_parquet(source)
+
+    with pytest.warns(UserWarning, match="Failed to apply projections"):
+        reloaded = Recording.from_file(source, apply_proj=True)
+
+    assert not reloaded._is_projected
+    assert reloaded.df.sort("total_nanos")["x"].to_list() == pytest.approx([r["x"] for r in rows])
+
+
 def test_from_file_skips_projection_without_proj_string(tmp_path):
     source = tmp_path / "no_proj.parquet"
     recording = Recording(

@@ -8,7 +8,9 @@
 - `yaw_original`, `vel_x_original`, `vel_y_original`, `acc_x_original` and `acc_y_original` keep the values from before the projection; a normal export restores them like `x_original`/`y_original`/`z_original`.
 - `Recording.apply_projections` warns if some rows carry a projection offset and others have none (rows without an offset are projected as source CRS coordinates).
   It decides per row: a frame's own offset, an explicit `None` (no offset, even with a default offset) or the default offset for frames without an entry.
-- `Recording.apply_projections` computes from the `*_original` columns: a repeated call no longer projects the positions and rotates the directions twice.
+- `Recording.apply_projections` computes from the `*_original` columns: a repeated call (e.g. after `Recording.from_file` with `apply_proj=True`) gives the same result.
+  Before, a second call shifted and transformed the already projected positions again.
+- `Recording.from_file` with `apply_proj=True` issues a `UserWarning` if the projection fails; before, it only logged the error, and the recording silently kept values that do not fit the map.
 - `Recording.apply_projections` keeps nulls in `x`, `y`, `yaw`, `vel_*` and `acc_*`; a vector with a missing component is null in both components.
   Rows without a position get null directions: the rotation at their position is unknown.
 - `Recording.apply_projections` stores the source CRS in `projections["proj_string"]` when it was taken from the map.

@@ -1,5 +1,4 @@
 import itertools
-import logging
 import typing
 from pathlib import Path
 from warnings import warn
@@ -585,8 +584,9 @@ class Recording:
         if apply_proj and r.projections and r._source_proj_string() is not None:
             try:
                 r.apply_projections()
-            except Exception:
-                logging.warning("Failed to apply projections.", exc_info=True)
+            except Exception as e:
+                # Loading still succeeds, but the unprojected values do not fit the map: make that visible.
+                warn(f"Failed to apply projections, the recording keeps its unprojected values: {e}", stacklevel=2)
         return r
 
     def to_file(self, filepath, *, materialize_projection: bool = False):
