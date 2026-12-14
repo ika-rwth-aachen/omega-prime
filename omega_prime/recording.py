@@ -605,18 +605,20 @@ class Recording:
         Apply projection transformations to the recording's moving object data based on the provided projection metadata
         and the map's projection. This method updates the `x`, `y`, and `z` columns of the recording's DataFrame
         according to the specified projections and transforms the coordinates to the target CRS if necessary.
-        Directions (`yaw`, `vel_x`/`vel_y`, `acc_x`/`acc_y`) and the bounding box polygons are rotated by the same
-        transformation, including the frame offset yaw, the map offset yaw and the grid convergence between the
+        Directions (`yaw`, `vel_x`/`vel_y`, `acc_x`/`acc_y`) and the bounding box polygons follow the same
+        transformation through its local derivative: for conformal projections (e.g. UTM to a local transverse
+        Mercator) a rotation by the frame offset yaw, the map offset yaw and the grid convergence between the
         source and the target CRS.
         The values before applying projections are stored in `<column>_original` columns (`x`, `y`, `z`, `yaw`,
         `vel_x`, `vel_y`, `acc_x`, `acc_y`) to preserve the original pose information for export or reference.
         The projection is always computed from these original columns, so calling this method again (e.g. after
         changing the map) does not project twice. A source CRS taken from the map is stored in
         `projections["proj_string"]`, so it stays the CRS of the original columns after the map is replaced.
-        Velocities and accelerations are rotated, not scaled by the projection's scale factor. Raises a `ValueError`
-        and leaves the recording unchanged if the transformation does not preserve angles (no single rotation holds
-        for all directions, e.g. Mercator to an equirectangular projection). Nulls stay null; a vector with a missing
-        component is null in both components, and a row without a position has null directions.
+        Velocities and accelerations keep their length (turned, not scaled by the projection's scale factor).
+        Warns if the transformation turns directions by more than 1 deg away from a pure rotation (e.g. Mercator to
+        an equirectangular projection: the bounding boxes then stay rectangles). Raises a `ValueError` and leaves the
+        recording unchanged if the transformation mirrors the coordinates (axis order of the CRS). Nulls stay null; a
+        vector with a missing component is null in both components, and a row without a position has null directions.
         Warns if some rows get a projection offset and others none (explicit `None` frames or no default offset).
         """
         if self._df.height == 0:

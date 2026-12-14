@@ -1,10 +1,13 @@
 # 0.3.9
 
-- `Recording.apply_projections` (also run by `Recording.from_file` with `apply_proj=True`) rotates `yaw`, `vel_x`/`vel_y`, `acc_x`/`acc_y` and the bounding box polygons together with the positions.
-  The rotation covers the frame offset yaw, the map offset heading and the grid convergence between the source and the map projection (e.g. about 2.3 deg between UTM zone 32N and a local transverse Mercator at 6 deg E).
+- `Recording.apply_projections` (also run by `Recording.from_file` with `apply_proj=True`) transforms `yaw`, `vel_x`/`vel_y`, `acc_x`/`acc_y` and the bounding box polygons together with the positions.
+  Directions go through the local derivative (Jacobian) of the projection chain, so they follow the projected positions.
+  For conformal projections this is a rotation by the frame offset yaw, the map offset heading and the grid convergence between the source and the map projection (e.g. about 2.3 deg between UTM zone 32N and a local transverse Mercator at 6 deg E).
+  Velocities and accelerations keep their length.
   Before, only `x`/`y` were transformed, so headings and motion vectors no longer matched the projected positions, and `materialize_projection` wrote this mismatch into the exported file.
-- `Recording.apply_projections` raises a `ValueError` (and leaves the recording unchanged) if the transformation from the source to the map projection does not preserve angles, e.g. spherical Mercator to an equirectangular projection.
-  No single rotation then fits all directions; before, such a transformation was accepted and gave headings and motion vectors that did not match the projected positions.
+- `Recording.apply_projections` warns if the transformation turns directions by more than 1 deg away from a pure rotation, e.g. spherical Mercator to an equirectangular projection: the bounding boxes then stay rectangles.
+  Small deviations such as Web Mercator (EPSG:3857) to UTM (below 0.1 deg) pass without a warning.
+- `Recording.apply_projections` raises a `ValueError` (and leaves the recording unchanged) if the transformation mirrors the coordinates, e.g. a CRS with northing first on one side; before, the positions were silently mirrored.
 - `yaw_original`, `vel_x_original`, `vel_y_original`, `acc_x_original` and `acc_y_original` keep the values from before the projection; a normal export restores them like `x_original`/`y_original`/`z_original`.
 - `Recording.apply_projections` warns if some rows carry a projection offset and others have none (rows without an offset are projected as source CRS coordinates).
   It decides per row: a frame's own offset, an explicit `None` (no offset, even with a default offset) or the default offset for frames without an entry.

@@ -16,14 +16,15 @@ import pyproj
 
 from .map import ProjectionOffset
 
-# Columns that hold directions in the x/y plane; they are rotated together with the positions.
+# Columns that hold directions in the x/y plane; they are transformed together with the positions.
 DIRECTIONAL_COLUMNS = ("yaw", "vel_x", "vel_y", "acc_x", "acc_y")
 # Columns that keep the values from before a projection, mapped to their base column.
 ORIGINAL_COLUMNS = {f"{base}_original": base for base in ("x", "y", "z", *DIRECTIONAL_COLUMNS)}
-# Step [m] of the probe points that give the local derivative of a projection, and the largest relative deviation of
-# that derivative from a scaled rotation (a transformation that preserves angles) that is accepted.
+# Step [m] of the probe points that give the local derivative (Jacobian) of a projection.
 _PROBE_M = 1.0
-_CONFORMAL_TOL = 1e-6
+# Largest angle by which a transformation may turn directions away from a pure rotation without a warning. Above it,
+# the bounding boxes (rectangles along the yaw) no longer match the projected shape of the objects.
+_ANGLE_DISTORTION_WARN = np.radians(1.0)
 
 
 def offset_components(offset: ProjectionOffset | None) -> tuple[float, float, float, float]:
@@ -164,20 +165,32 @@ def restore_originals(df: pl.DataFrame) -> pl.DataFrame:
     return df.with_columns(pl.col(orig).alias(base) for orig, base in ORIGINAL_COLUMNS.items())
 
 
-def _require_conformal(a, b, c, d, source_crs: pyproj.CRS, target_crs: pyproj.CRS):
+def _check_derivative(a, b, c, d, source_crs: pyproj.CRS, target_crs: pyproj.CRS):
     """
-    Raise if the local derivative `[[a, b], [c, d]]` does not preserve angles (`a = d`, `b = -c`) at a row with a
-    position: no single rotation then holds for all directions.
+    Check the local derivative `[[a, b], [c, d]]` at the rows with a position. Raise if it mirrors (usually a CRS with
+    northing first on one side): the projected positions are wrong then, too. Warn if it turns directions by more than
+    `_ANGLE_DISTORTION_WARN` away from a pure rotation, i.e. if the transformation does not preserve angles.
     """
-    with np.errstate(invalid="ignore", divide="ignore"):
-        distortion = np.hypot(a - d, b + c) / np.hypot(a, c)
-    distortion = distortion[np.isfinite(distortion)]
-    if distortion.size and distortion.max() > _CONFORMAL_TOL:
+    # Split the derivative into a scaled rotation (length s) and a scaled reflection (length q). Directions deviate from
+    # the rotation by at most arcsin(q / s); q >= s means a negative or zero determinant.
+    s = np.hypot(a + d, c - b) / 2
+    q = np.hypot(a - d, b + c) / 2
+    valid = np.isfinite(s) & np.isfinite(q)
+    s, q = s[valid], q[valid]
+    transformation = f"The transformation from {source_crs.to_string()!r} to {target_crs.to_string()!r}"
+    if np.any(q >= s):
         raise ValueError(
-            f"The transformation from {source_crs.to_string()!r} to {target_crs.to_string()!r} does not preserve "
-            f"angles (relative distortion up to {distortion.max():.2g}); directions cannot be rotated consistently. "
-            "Use conformal projections (e.g. UTM, transverse Mercator) for the recording and the map."
+            f"{transformation} mirrors or collapses the coordinates. Check the axis order of both CRS "
+            "(e.g. EPSG codes with northing first)."
         )
+    if s.size:
+        distortion = np.arcsin(np.max(q / s))
+        if distortion > _ANGLE_DISTORTION_WARN:
+            warn(
+                f"{transformation} does not preserve angles: it turns directions by up to "
+                f"{np.degrees(distortion):.2g} deg against a pure rotation. yaw, velocities and accelerations follow "
+                "the projected positions, but the bounding boxes stay rectangles and speeds are not scaled."
+            )
 
 
 def project_moving_objects(
@@ -193,11 +206,13 @@ def project_moving_objects(
     Chain: recording frame -> source CRS (frame offset from `projections`) -> target CRS -> map frame (map offset).
     Writes `x`, `y`, `z`, `yaw`, `vel_x`/`vel_y` and `acc_x`/`acc_y` and keeps the values from before the first
     projection in the `*_original` columns (see `ensure_originals`); it always computes from these, so a repeated call
-    does not project twice. Directions are rotated by the frame offset yaw, the map offset yaw and the grid convergence
-    between both CRS; velocities and accelerations are rotated, not scaled. Raises a `ValueError` if the
-    transformation does not preserve angles (e.g. Mercator to an equirectangular projection), before anything is
-    written. Nulls stay null; a vector with a missing component and the directions of a row without a position are
-    null. Warns if some rows get a frame offset and others none.
+    does not project twice. Directions go through the local derivative (Jacobian) of the same chain, so they follow
+    the projected positions: for a transformation that preserves angles (e.g. UTM to a local transverse Mercator) this
+    is a rotation by the frame offset yaw, the map offset yaw and the grid convergence between both CRS. Velocities
+    and accelerations keep their length (turned, not scaled). Warns if the transformation turns directions by more than
+    1 deg away from a pure rotation (e.g. Mercator to an equirectangular projection), and raises a `ValueError` before
+    anything is written if it mirrors the coordinates (axis order). Nulls stay null; a vector with a missing component
+    and the directions of a row without a position are null. Warns if some rows get a frame offset and others none.
     """
     df = ensure_originals(df)
     offsets = row_offsets(projections, df["total_nanos"])
@@ -226,24 +241,31 @@ def project_moving_objects(
 
     # Directions change with the frame offset yaw, the map offset yaw and the grid convergence between the source
     # and the target CRS (e.g. UTM vs. a local transverse Mercator). Push points one step along the local x and y axes
-    # through the same chain: their images (a, c) and (b, d) give the local derivative. If it preserves angles, one
-    # rotation, the direction of the x image, holds for all directions. It does not depend on yaw, so rows without a
-    # valid yaw still get their vel/acc rotated.
+    # through the same chain: their images (a, c) and (b, d) give the local derivative, which maps every direction
+    # exactly like the positions around it, also where the transformation does not preserve angles. It does not
+    # depend on yaw, so rows without a valid yaw still get their vel/acc transformed.
     x_east, y_east = to_map_local(x + _PROBE_M, y)
     x_north, y_north = to_map_local(x, y + _PROBE_M)
     a, c = x_east - x_new, y_east - y_new
     b, d = x_north - x_new, y_north - y_new
-    _require_conformal(a, b, c, d, source_crs, target_crs)
-    rotation = np.arctan2(c, a)
+    _check_derivative(a, b, c, d, source_crs, target_crs)
 
+    def map_direction(vx, vy):
+        "Vectors through the local derivative, with their length kept. Zero vectors stay zero, NaN stays NaN."
+        jx, jy = a * vx + b * vy, c * vx + d * vy
+        length, mapped_length = np.hypot(vx, vy), np.hypot(jx, jy)
+        scale = np.divide(length, mapped_length, out=np.zeros_like(length), where=mapped_length > 0)
+        return jx * scale, jy * scale
+
+    yaw_x, yaw_y = map_direction(np.cos(yaw), np.sin(yaw))
     new_values = {
         "x": x_new,
         "y": y_new,
         "z": df["z_original"].to_numpy() + offsets.z - m_oz,
-        "yaw": wrap_angle(yaw + rotation),
+        "yaw": wrap_angle(np.arctan2(yaw_y, yaw_x)),
     }
     for vector in ("vel", "acc"):
         vx, vy = df[f"{vector}_x_original"].to_numpy(), df[f"{vector}_y_original"].to_numpy()
-        new_values[f"{vector}_x"], new_values[f"{vector}_y"] = rotate(vx, vy, rotation)
+        new_values[f"{vector}_x"], new_values[f"{vector}_y"] = map_direction(vx, vy)
 
     return df.with_columns(pl.Series(name=c, values=v, dtype=pl.Float64).fill_nan(None) for c, v in new_values.items())

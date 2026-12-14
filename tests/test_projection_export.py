@@ -270,9 +270,10 @@ def test_apply_projections_keeps_directions_consistent_with_map_offset_heading()
     assert_directions_consistent(recording.df)
 
 
-def test_apply_projections_rejects_transformation_that_does_not_preserve_angles():
+def test_apply_projections_maps_directions_through_transformation_that_does_not_preserve_angles():
     # Spherical Mercator -> equirectangular at 60 deg N: the x axis keeps its direction, but a 45 deg course ends up at
-    # about 26.6 deg, so no single rotation fits all directions.
+    # atan(cos(60 deg)) = 26.57 deg, so no single rotation fits all directions. The directions must follow the
+    # projected positions anyway, and the distortion of the bounding boxes is worth a warning.
     mercator_60n = ProjectionOffset(x=0.0, y=6378137.0 * math.log(math.tan(math.pi / 4 + math.radians(30))))
     equirectangular = "+proj=eqc +lat_ts=0 +lon_0=0 +datum=WGS84 +units=m +no_defs"
     recording = Recording(
@@ -281,7 +282,43 @@ def test_apply_projections_rejects_transformation_that_does_not_preserve_angles(
         projections={"proj_string": "EPSG:3857", None: mercator_60n},
     )
 
-    with pytest.raises(ValueError, match="does not preserve angles"):
+    with pytest.warns(UserWarning, match="does not preserve angles"):
+        recording.apply_projections()
+    df = recording.df
+
+    for yaw in df["yaw"]:
+        assert angle_diff(yaw, math.atan(0.5)) == pytest.approx(0.0, abs=1e-6)
+    assert_directions_consistent(df)
+
+
+def test_apply_projections_maps_directions_from_web_mercator():
+    # Web Mercator applies the spherical formula to ellipsoidal coordinates, so it does not preserve angles exactly:
+    # near Aachen, directions deviate from a pure rotation by up to about 0.08 deg. They must still follow the
+    # projected positions, without a warning.
+    aachen_web_mercator = ProjectionOffset(x=673_500.0, y=6_579_700.0)
+    recording = Recording(
+        moving_rows(0.7),
+        map=MapOdr.create(open_drive(LOCAL_TMERC), name="tmerc"),
+        projections={"proj_string": "EPSG:3857", None: aachen_web_mercator},
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        recording.apply_projections()
+
+    assert_directions_consistent(recording.df)
+
+
+def test_apply_projections_rejects_mirroring_transformation():
+    # The same projection with northing first: the transformation swaps the axes, so the positions would be mirrored.
+    north_east = LOCAL_TMERC.replace("+no_defs", "+axis=neu +no_defs")
+    recording = Recording(
+        moving_rows(0.3),
+        map=MapOdr.create(open_drive(LOCAL_TMERC), name="tmerc"),
+        projections={"proj_string": north_east, None: ProjectionOffset(x=5.0, y=-3.0)},
+    )
+
+    with pytest.raises(ValueError, match="mirrors"):
         recording.apply_projections()
     assert not recording._is_projected
 
