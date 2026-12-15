@@ -152,6 +152,8 @@ UTM_32N = "EPSG:32632"
 LOCAL_TMERC = (
     "+proj=tmerc +lat_0=50.7795585854429 +lon_0=6.05069819822389 +k=1 +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs"
 )
+# EPSG:3857 as a PROJ string: a geoReference takes no EPSG codes.
+WEB_MERCATOR_PROJ = "+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +k=1 +units=m +nadgrids=@null +no_defs"
 UTM_ORIGIN = ProjectionOffset(x=292087.91958096693, y=5629458.721799827, z=255.0, yaw=0.0)
 
 
@@ -273,7 +275,7 @@ def test_apply_projections_keeps_directions_consistent_with_map_offset_heading()
 def test_apply_projections_maps_directions_through_transformation_that_does_not_preserve_angles():
     # Spherical Mercator -> equirectangular at 60 deg N: the x axis keeps its direction, but a 45 deg course ends up at
     # atan(cos(60 deg)) = 26.57 deg, so no single rotation fits all directions. The directions must follow the
-    # projected positions anyway, and the distortion of the bounding boxes is worth a warning.
+    # projected positions anyway, and the changed lengths are worth a warning.
     # The equirectangular projection is on the sphere of EPSG:3857: with +datum=WGS84, newer PROJ (9.8 in pyproj 3.8,
     # not yet 9.5) uses the ellipsoidal formula, which turns the course by another 0.02 deg.
     mercator_60n = ProjectionOffset(x=0.0, y=6378137.0 * math.log(math.tan(math.pi / 4 + math.radians(30))))
@@ -284,7 +286,7 @@ def test_apply_projections_maps_directions_through_transformation_that_does_not_
         projections={"proj_string": "EPSG:3857", None: mercator_60n},
     )
 
-    with pytest.warns(UserWarning, match="does not preserve angles"):
+    with pytest.warns(UserWarning, match="scales lengths"):
         recording.apply_projections()
     df = recording.df
 
@@ -293,22 +295,71 @@ def test_apply_projections_maps_directions_through_transformation_that_does_not_
     assert_directions_consistent(df)
 
 
-def test_apply_projections_maps_directions_from_web_mercator():
-    # Web Mercator applies the spherical formula to ellipsoidal coordinates, so it does not preserve angles exactly:
-    # near Aachen, directions deviate from a pure rotation by up to about 0.08 deg. They must still follow the
-    # projected positions, without a warning.
+def test_apply_projections_warns_if_lengths_change():
+    # Web Mercator stretches lengths by 1 / cos(latitude), about 1.58 near Aachen, and preserves angles except for about
+    # 0.08 deg. Directions must follow the projected positions, but dimensions and speeds do not fit them.
     aachen_web_mercator = ProjectionOffset(x=673_500.0, y=6_579_700.0)
+    for source, offset, target, scale in (
+        ("EPSG:3857", aachen_web_mercator, LOCAL_TMERC, 0.633),
+        (UTM_32N, UTM_ORIGIN, WEB_MERCATOR_PROJ, 1.58),
+    ):
+        recording = Recording(
+            moving_rows(0.7),
+            map=MapOdr.create(open_drive(target), name="map"),
+            projections={"proj_string": source, None: offset},
+        )
+
+        with pytest.warns(UserWarning, match="scales lengths"):
+            recording.apply_projections()
+
+        df = recording.df.sort("total_nanos")
+        assert_directions_consistent(df)
+        step = math.hypot(df["x"][1] - df["x"][0], df["y"][1] - df["y"][0])
+        assert step == pytest.approx(scale, rel=5e-3)  # 1 m in the recording
+
+
+@pytest.mark.parametrize("crs", ["+proj=longlat +datum=WGS84 +no_defs", "OGC:CRS84"])
+@pytest.mark.parametrize("lon, lat", [(6.0507, 50.7795), (6.3, 50.9), (9.5, 52.0)])
+@pytest.mark.parametrize("yaw", [0.3, -2.5])
+def test_apply_projections_from_degrees(crs, lon, lat, yaw):
+    # Positions in degrees, yaw and velocities metric against east and north. The reference is the geodesic along the
+    # heading.
+    geod = pyproj.Geod(ellps="WGS84")
+    rows = moving_rows(yaw)
+    for k, row in enumerate(rows):
+        row["x"], row["y"], _ = geod.fwd(lon, lat, 90 - math.degrees(yaw), float(k))
     recording = Recording(
-        moving_rows(0.7),
-        map=MapOdr.create(open_drive(LOCAL_TMERC), name="tmerc"),
-        projections={"proj_string": "EPSG:3857", None: aachen_web_mercator},
+        rows, map=MapOdr.create(open_drive(LOCAL_TMERC), name="tmerc"), projections={"proj_string": crs}
     )
 
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         recording.apply_projections()
 
-    assert_directions_consistent(recording.df)
+    df = recording.df.sort("total_nanos")
+    assert_directions_consistent(df)
+    assert math.hypot(df["x"][1] - df["x"][0], df["y"][1] - df["y"][0]) == pytest.approx(1.0, rel=1e-3)
+
+
+@pytest.mark.parametrize(
+    "source, target, offset, message",
+    [
+        (UTM_32N, "+proj=longlat +datum=WGS84 +no_defs", UTM_ORIGIN, "is in degrees"),
+        ("+proj=longlat +datum=WGS84 +no_defs", LOCAL_TMERC, ProjectionOffset(x=6.0, y=50.0, yaw=0.1), "with a yaw"),
+        ("EPSG:4326", LOCAL_TMERC, ProjectionOffset(x=50.0, y=6.0), "OGC:CRS84"),  # latitude first
+    ],
+)
+def test_apply_projections_rejects_degrees_that_cannot_be_metric(source, target, offset, message):
+    rows = [row | {"x": 0.0, "y": 0.0} for row in moving_rows(0.3)]
+    recording = Recording(
+        rows,
+        map=MapOdr.create(open_drive(target), name="map"),
+        projections={"proj_string": source, None: offset},
+    )
+
+    with pytest.raises(ValueError, match=message):
+        recording.apply_projections()
+    assert not recording._is_projected
 
 
 def test_apply_projections_rejects_mirroring_transformation():
@@ -323,6 +374,24 @@ def test_apply_projections_rejects_mirroring_transformation():
     with pytest.raises(ValueError, match="mirrors"):
         recording.apply_projections()
     assert not recording._is_projected
+
+
+def test_apply_projections_ignores_the_unit_if_the_map_has_the_same_crs():
+    # Maps with metric geometry often name +proj=longlat. Nothing is converted then, only the offsets are applied.
+    rows = moving_rows(0.3)
+    recording = Recording(
+        rows,
+        map=MapOdr.create(open_drive("+proj=longlat +datum=WGS84 +no_defs"), name="longlat"),
+        projections={None: ProjectionOffset(x=100.0, y=200.0, yaw=0.5)},
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        recording.apply_projections()
+
+    df = recording.df.sort("total_nanos")
+    assert_directions_consistent(df)
+    assert df["yaw"].to_list() == pytest.approx([0.8] * 3)
 
 
 def test_export_after_projection_restores_original_directions(tmp_path):
@@ -517,20 +586,28 @@ def test_frame_numbers_follow_time():
 
 
 def test_from_file_warns_if_projection_fails(tmp_path):
-    # The map has no projection: loading succeeds, but the unprojected values must not pass silently.
-    source = tmp_path / "map_without_projection.parquet"
+    # The map has no projection: loading succeeds, but the unprojected values must not pass silently. Every file gets
+    # its own warning, also with the default filter, which shows a repeated text only once.
     rows = moving_rows(0.0)
-    Recording(
+    recording = Recording(
         rows,
         map=MapOdr.create("<OpenDRIVE><header/></OpenDRIVE>", name="no_projection"),
         projections={"proj_string": UTM_32N, None: UTM_ORIGIN},
-    ).to_parquet(source)
+    )
+    sources = [tmp_path / "a.parquet", tmp_path / "b.parquet"]
+    for source in sources:
+        recording.to_parquet(source)
 
-    with pytest.warns(UserWarning, match="Failed to apply projections"):
-        reloaded = Recording.from_file(source, apply_proj=True)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("default")
+        reloaded = [Recording.from_file(source, apply_proj=True) for source in sources]
 
-    assert not reloaded._is_projected
-    assert reloaded.df.sort("total_nanos")["x"].to_list() == pytest.approx([r["x"] for r in rows])
+    messages = [str(w.message) for w in caught if "Failed to apply projections" in str(w.message)]
+    assert len(messages) == 2
+    assert all(str(source) in message for source, message in zip(sources, messages))
+    for r in reloaded:
+        assert not r._is_projected
+        assert r.df.sort("total_nanos")["x"].to_list() == pytest.approx([row["x"] for row in rows])
 
 
 def test_from_file_skips_projection_without_proj_string(tmp_path):

@@ -551,7 +551,8 @@ class Recording:
             validate (bool): Whether to validate the data against the schema.
             parse_map (bool): Whether to create python objects from the map data or just load it.
             step_size (float): Step size for map parsing, if applicable (Used for ASAM OpenDRIVE).
-            apply_proj (bool): Whether to apply projection transformations to the recording's moving object data.
+            apply_proj (bool): Whether to apply projection transformations to the recording's moving object data. If
+                that fails, a warning is issued and the recording keeps its unprojected values.
 
         Returns:
             Recording (Recording): The loaded Recording object.
@@ -586,7 +587,12 @@ class Recording:
                 r.apply_projections()
             except Exception as e:
                 # Loading still succeeds, but the unprojected values do not fit the map: make that visible.
-                warn(f"Failed to apply projections, the recording keeps its unprojected values: {e}", stacklevel=2)
+                # Python shows a repeated text only once, so name the file.
+                warn(
+                    f"Failed to apply projections of {filepath}, the recording keeps its unprojected values: "
+                    f"{type(e).__name__}: {e}",
+                    stacklevel=2,
+                )
         return r
 
     def to_file(self, filepath, *, materialize_projection: bool = False):
@@ -602,24 +608,15 @@ class Recording:
 
     def apply_projections(self):
         """
-        Apply projection transformations to the recording's moving object data based on the provided projection metadata
-        and the map's projection. This method updates the `x`, `y`, and `z` columns of the recording's DataFrame
-        according to the specified projections and transforms the coordinates to the target CRS if necessary.
-        Directions (`yaw`, `vel_x`/`vel_y`, `acc_x`/`acc_y`) and the bounding box polygons follow the same
-        transformation through its local derivative: for conformal projections (e.g. UTM to a local transverse
-        Mercator) a rotation by the frame offset yaw, the map offset yaw and the grid convergence between the
-        source and the target CRS.
-        The values before applying projections are stored in `<column>_original` columns (`x`, `y`, `z`, `yaw`,
-        `vel_x`, `vel_y`, `acc_x`, `acc_y`) to preserve the original pose information for export or reference.
-        The projection is always computed from these original columns, so calling this method again (e.g. after
-        changing the map) does not project twice. A source CRS taken from the map is stored in
-        `projections["proj_string"]`, so it stays the CRS of the original columns after the map is replaced.
-        Velocities and accelerations keep their length (turned, not scaled by the projection's scale factor).
-        Warns if the transformation turns directions by more than 1 deg away from a pure rotation (e.g. Mercator to
-        an equirectangular projection: the bounding boxes then stay rectangles). Raises a `ValueError` and leaves the
-        recording unchanged if the transformation mirrors the coordinates (axis order of the CRS). Nulls stay null; a
-        vector with a missing component is null in both components, and a row without a position has null directions.
-        Warns if some rows get a projection offset and others none (explicit `None` frames or no default offset).
+        Project the moving objects from the CRS of the recording into the local frame of the map, based on the
+        projection metadata of the recording and the projection of the map.
+        Updates the positions `x`, `y`, `z`, the directions `yaw`, `vel_x`/`vel_y`, `acc_x`/`acc_y` and the bounding box
+        polygons. The values from before are kept in `<column>_original` columns for export or reference. The
+        projection is always computed from these, so calling this method again (e.g. after changing the map) does not
+        project twice. A source CRS taken from the map is stored in `projections["proj_string"]`, so it stays the CRS of
+        the original columns after the map is replaced.
+        See `omega_prime.projection.project_moving_objects` for the handling of directions, units and nulls, and for the
+        transformations that warn or raise a `ValueError`. The recording is unchanged if it raises.
         """
         if self._df.height == 0:
             return self

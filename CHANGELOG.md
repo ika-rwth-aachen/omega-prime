@@ -5,15 +5,18 @@
   For conformal projections this is a rotation by the frame offset yaw, the map offset heading and the grid convergence between the source and the map projection (e.g. about 2.3 deg between UTM zone 32N and a local transverse Mercator at 6 deg E).
   Velocities and accelerations keep their length.
   Before, only `x`/`y` were transformed, so headings and motion vectors no longer matched the projected positions, and `materialize_projection` wrote this mismatch into the exported file.
-- `Recording.apply_projections` warns if the transformation turns directions by more than 1 deg away from a pure rotation, e.g. spherical Mercator to an equirectangular projection: the bounding boxes then stay rectangles.
-  Small deviations such as Web Mercator (EPSG:3857) to UTM (below 0.1 deg) pass without a warning.
-- `Recording.apply_projections` raises a `ValueError` (and leaves the recording unchanged) if the transformation mirrors the coordinates, e.g. a CRS with northing first on one side; before, the positions were silently mirrored.
+- `Recording.apply_projections` warns if the transformation changes lengths by more than 1 % in any direction, e.g. to or from Web Mercator (EPSG:3857) or an equirectangular projection: directions follow the projected positions, but dimensions, speeds and accelerations are not scaled.
+- `Recording.apply_projections` supports recordings in degrees (`x` longitude, `y` latitude, e.g. `+proj=longlat` or `OGC:CRS84`): `yaw`, `vel_*` and `acc_*` are metric, with x pointing east and y north.
+- `Recording.apply_projections` raises a `ValueError` (and leaves the recording unchanged) if
+  - the transformation mirrors the coordinates, e.g. a CRS with northing or latitude first on one side; before, the positions were silently mirrored,
+  - the map projection is in degrees and differs from the projection of the recording,
+  - a projection offset with a yaw is given for coordinates in degrees.
 - `yaw_original`, `vel_x_original`, `vel_y_original`, `acc_x_original` and `acc_y_original` keep the values from before the projection; a normal export restores them like `x_original`/`y_original`/`z_original`.
 - `Recording.apply_projections` warns if some rows carry a projection offset and others have none (rows without an offset are projected as source CRS coordinates).
   It decides per row: a frame's own offset, an explicit `None` (no offset, even with a default offset) or the default offset for frames without an entry.
 - `Recording.apply_projections` computes from the `*_original` columns: a repeated call (e.g. after `Recording.from_file` with `apply_proj=True`) gives the same result.
   Before, a second call shifted and transformed the already projected positions again.
-- `Recording.from_file` with `apply_proj=True` issues a `UserWarning` if the projection fails; before, it only logged the error, and the recording silently kept values that do not fit the map.
+- `Recording.from_file` with `apply_proj=True` issues a `UserWarning` that names the file if the projection fails; before, it only logged the error, and the recording silently kept values that do not fit the map.
 - `Recording.apply_projections` keeps nulls in `x`, `y`, `yaw`, `vel_*` and `acc_*`; a vector with a missing component is null in both components.
   Rows without a position get null directions: the rotation at their position is unknown.
 - `Recording.apply_projections` stores the source CRS in `projections["proj_string"]` when it was taken from the map.
