@@ -1,3 +1,4 @@
+import copy
 import itertools
 import typing
 from pathlib import Path
@@ -15,19 +16,28 @@ import shapely
 from matplotlib import pyplot as plt
 from matplotlib.patches import Polygon as PltPolygon
 
+from . import environmental_conditions as envc
+from .environmental_conditions import (  # noqa: F401
+    PRECIPITATION_AMOUNT_REFERENCE_TYPE,
+    PRECIPITATION_INTENSITY_REFERENCE_TYPE,
+)
 from .map import MapOsi, MapOsiCenterline, ProjectionOffset
 from .map_odr import MapOdr
 from .maposicenterlinesegmentation import MapOsiCenterlineSegmentation
 from .mapodrsegmentation import MapODRSegmentation
+from . import interpolation
 from .projection import (
     ORIGINAL_COLUMNS,
     decode_projections,
     encode_projections,
+    has_originals,
     offset_for_timestamp,
+    originals_to_source,
     project_moving_objects,
     restore_originals,
+    row_offsets,
+    source_to_originals,
     validate_projections,
-    wrap_angle,
 )
 from .schemas import polars_schema, recording_moving_object_schema
 from . import types
@@ -35,12 +45,6 @@ from . import types
 
 def timestamp2ts(timestamp: betterosi.Timestamp):
     return timestamp.seconds * 1_000_000_000 + timestamp.nanos
-
-
-def nearest_interp(xi, x, y):
-    # https://stackoverflow.com/a/21003629
-    idx = np.abs(x - xi[:, None])
-    return y[idx.argmin(axis=1)]
 
 
 class MovingObject:
@@ -127,6 +131,9 @@ class Recording:
         projections (dict): Projection metadata with structure
             `{"proj_string": str | None, None: ProjectionOffset | None, int: ProjectionOffset | None}`.
         traffic_light_states (dict): Dictionary mapping timestamps to traffic light states.
+        environmental_conditions (dict): Dictionary mapping timestamps (`total_nanos`) to
+            `betterosi.EnvironmentalConditions`. Only timestamps that carry conditions have an entry.
+            Conditions of timestamps without moving objects are kept in the dictionary but not exported.
         host_vehicle_idx (int | None): Index of the host vehicle, if applicable.
     """
 
@@ -223,6 +230,7 @@ class Recording:
         host_vehicle_idx: int | None = None,
         validate=False,
         traffic_light_states: dict | None = None,
+        environmental_conditions: dict | None = None,
     ):
         "Initialize a Recording instance."
         df = self._ensure_polars_dataframe(df)
@@ -240,6 +248,7 @@ class Recording:
         df = self._ensure_motion_norm_columns(df)
         self.projections = validate_projections(projections)
         self.traffic_light_states = traffic_light_states if traffic_light_states is not None else {}
+        self.environmental_conditions = environmental_conditions if environmental_conditions is not None else {}
 
         df = bbx_to_polygon(df)
 
@@ -285,6 +294,27 @@ class Recording:
             self._moving_objects = {int(idx): self._MovingObjectClass(self, idx) for idx in self._df["idx"].unique()}
 
         return self._moving_objects
+
+    def set_environmental_conditions(
+        self, conditions: betterosi.EnvironmentalConditions, nanos: typing.Iterable[int] | None = None
+    ):
+        """
+        Set environmental conditions for the given timestamps (default: all frames of the recording).
+        Each timestamp gets its own copy of `conditions`.
+        """
+        for n in self.nanos2frame if nanos is None else nanos:
+            self.environmental_conditions[int(n)] = copy.deepcopy(conditions)
+
+    @property
+    def environmental_conditions_df(self) -> pl.DataFrame:
+        """
+        Environmental conditions as a DataFrame with one row per timestamp that carries conditions.
+        Enumerations are given as their integer value. A field that is not set (also one of an unset sub-message
+        `time_of_day`, `clouds`, `wind`, `sun`) is null; a field set to 0 is 0 (calm wind, sun on the horizon).
+        `precipitation_intensity` (mm/h) and `precipitation_amount` (mm) are measured values taken from
+        `source_reference` and null if there is no such reference. `environmental_conditions.from_row` is the inverse.
+        """
+        return envc.to_df(self.environmental_conditions, self.nanos2frame)
 
     def _parse_map_projection(self):
         if self.map is None:
@@ -361,12 +391,15 @@ class Recording:
                     gt.lane = [l._osi for l in self.map.lanes.values()]
             if nanos in self.traffic_light_states:
                 gt.traffic_light = self.traffic_light_states[nanos]
+            if nanos in self.environmental_conditions:
+                gt.environmental_conditions = self.environmental_conditions[nanos]
             yield gt
 
     @classmethod
     def from_osi_gts(cls, gts: list[betterosi.GroundTruth], **kwargs):
         projs: dict[typing.Any, typing.Any] = {"proj_string": None}
         traffic_light_states = {}
+        environmental_conditions = {}
 
         gts, tmp_gts = itertools.tee(gts, 2)
         first_gt = next(tmp_gts)
@@ -405,6 +438,8 @@ class Recording:
                             )
 
                 traffic_light_states[total_nanos] = gt.traffic_light
+                if gt.environmental_conditions is not None:
+                    environmental_conditions[total_nanos] = gt.environmental_conditions
 
                 for mv in gt.moving_object:
                     yield dict(
@@ -433,6 +468,9 @@ class Recording:
                     )
 
         df_mv = pl.DataFrame(get_gts(), schema=polars_schema).sort(["total_nanos", "idx"])
+        # conditions given explicitly (not None) take precedence over those of the ground truths
+        if kwargs.get("environmental_conditions") is None:
+            kwargs["environmental_conditions"] = environmental_conditions
         return cls(
             df_mv,
             projections=projs,
@@ -470,6 +508,7 @@ class Recording:
         df = pl.DataFrame(t, schema_overrides=polars_schema)
         host_vehicle_idx = None
         projections: dict[typing.Any, typing.Any] = {}
+        environmental_conditions: dict[int, betterosi.EnvironmentalConditions] = {}
         map = None
         metadata = t.schema.metadata or {}
         if metadata:
@@ -477,6 +516,12 @@ class Recording:
                 host_vehicle_idx = int(metadata[b"host_vehicle_idx"].decode())
 
             projections = decode_projections(metadata.get(b"projections_json"))
+            try:
+                environmental_conditions = envc.decode(
+                    metadata.get(b"environmental_conditions_json"), df["total_nanos"].unique()
+                )
+            except Exception as e:
+                warn(f"The environmental conditions could not be read: {e!r}")
 
             map_parsing = {}
             for MC in MAP_CLASSES:
@@ -493,6 +538,9 @@ class Recording:
                         if map is not None:
                             break
 
+        # conditions given explicitly (not None) take precedence over those of the file
+        if kwargs.get("environmental_conditions") is None:
+            kwargs["environmental_conditions"] = environmental_conditions
         return cls(
             df,
             map=map,
@@ -515,6 +563,9 @@ class Recording:
         encoded_projections = encode_projections(projections)
         if encoded_projections:
             proj_meta[b"projections_json"] = encoded_projections
+        encoded_conditions = envc.encode(self.environmental_conditions, self.nanos2frame)
+        if encoded_conditions:
+            metadata[b"environmental_conditions_json"] = encoded_conditions
         to_drop = ["frame"]
         optional_cols = [
             "polygon",
@@ -639,73 +690,42 @@ class Recording:
         return self
 
     def interpolate(self, new_nanos: list[int] | None = None, hz: float | None = None):
-        "Interpolate the recording to new timestamps or a given frequency."
+        """
+        Interpolate the recording to new timestamps or a given frequency and return it.
+        Traffic light states, environmental conditions and projection offsets are taken from the nearest original
+        timestamp. If several original timestamps fall onto one new timestamp (downsampling), the nearest one that
+        carries the information is used. When the whole recording is resampled (`new_nanos` not given), this includes
+        the original timestamps after the last new one; explicitly given `new_nanos` crop the information to their range.
+        The original pose and motion (`<column>_original`, before `apply_projections()`) are interpolated in the source
+        coordinate reference system, since the projection offsets can change from one timestamp to the next.
+        """
         df = self._df
-        nanos_min, nanos_max, frame_min, frame_max = df.select(
-            nanos_min=pl.col("total_nanos").min(),
-            nanos_max=pl.col("total_nanos").max(),
-            frame_min=pl.col("frame").min(),
-            frame_max=pl.col("frame").max(),
-        ).row(0)
-        if new_nanos is None:
-            if hz is None:
-                new_nanos = np.linspace(nanos_min, nanos_max, frame_max - frame_min, dtype=int)
-            else:
-                step = 1e9 / hz
-                new_nanos = np.arange(start=nanos_min, stop=nanos_max + 1, step=step, dtype=int)
-        else:
-            new_nanos = np.array(new_nanos)
-        new_dfs = []
-        for [idx], track_df in df.group_by("idx"):
-            track_data = {}
-            track_new_nanos = new_nanos[
-                np.logical_and(
-                    track_df["total_nanos"].min() <= new_nanos,
-                    track_df["total_nanos"].max() >= new_nanos,
-                )
-            ]
-            for c in [
-                "x",
-                "y",
-                "z",
-                "vel_x",
-                "vel_y",
-                "vel_z",
-                "acc_x",
-                "acc_y",
-                "acc_z",
-                "length",
-                "width",
-                "height",
-            ]:
-                track_data[c] = np.interp(track_new_nanos, track_df["total_nanos"], track_df[c])
-            for c in ["type", "subtype", "role"]:
-                track_data[c] = nearest_interp(
-                    track_new_nanos,
-                    track_df["total_nanos"].to_numpy(),
-                    track_df[c].to_numpy(),
-                )
-            for c in ["roll", "pitch", "yaw"]:
-                # Unwrap angles to handle discontinuities, then interpolate, then wrap back to [-π, π]
-                unwrapped_angles = np.unwrap(track_df[c])
-                interpolated = np.interp(track_new_nanos, track_df["total_nanos"], unwrapped_angles)
-                track_data[c] = wrap_angle(interpolated)
-            new_track_df = pl.DataFrame(track_data)
-            new_track_df = new_track_df.with_columns(
-                pl.Series(
-                    name="idx",
-                    values=np.ones_like(track_new_nanos) * idx,
-                    dtype=polars_schema["idx"],
-                ),
-                pl.Series(
-                    name="total_nanos",
-                    values=track_new_nanos,
-                    dtype=polars_schema["total_nanos"],
-                ),
-            )
-            new_dfs.append(new_track_df)
-        new_df = pl.concat(new_dfs, how="vertical")
-        return self.__init__(df=new_df, map=self.map, host_vehicle_idx=self.host_vehicle_idx)
+        originals = has_originals(df)
+        if originals:
+            df = originals_to_source(df, row_offsets(self.projections, df["total_nanos"]))
+        crop = new_nanos is not None
+        new_df = interpolation.interpolate_tracks(
+            df, np.array(new_nanos) if crop else interpolation.default_nanos(df, hz)
+        )
+
+        move = interpolation.carry_over(
+            np.array(sorted(self.nanos2frame), dtype=np.int64),
+            new_df["total_nanos"].unique().sort().to_numpy(),
+            crop,
+        )
+        frame_offsets = {k: v for k, v in self.projections.items() if isinstance(k, int)}
+        projections = {k: v for k, v in self.projections.items() if not isinstance(k, int)} | move(frame_offsets)
+        if originals:
+            new_df = source_to_originals(new_df, row_offsets(projections, new_df["total_nanos"]))
+        self.__init__(
+            df=new_df,
+            map=self.map,
+            host_vehicle_idx=self.host_vehicle_idx,
+            projections=projections,
+            traffic_light_states=move(self.traffic_light_states),
+            environmental_conditions=move(self.environmental_conditions),
+        )
+        return self
 
     def _create_legend(self, ax):
         handles, labels = ax.get_legend_handles_labels()
